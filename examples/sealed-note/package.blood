@@ -1,0 +1,7 @@
+/// End-to-end example: send a private note to someone knowing only their ML-KEM key.
+Package {
+    name: "sealed-note"
+    entry: "sealed_note.main"
+    caps: [.Random, .Stdio]
+    deps: [Dep { name: "mlkem", source: .Path { path: "../../mlkem" }, caps: [.Random] }]
+}

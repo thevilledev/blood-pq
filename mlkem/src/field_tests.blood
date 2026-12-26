@@ -1,0 +1,108 @@
+/// Tests for arithmetic modulo q. These compare against `/` and `%`, which the
+/// code under test avoids.
+namespace mlkem
+
+/// `floor(2^d * x / q + 1/2) mod 2^d`, written the slow, obvious way.
+priv fn compress_by_division(d: u64, x: u64) -> u64 { ((2 * (x << d) + Q) / (2 * Q)) % (1 << d) }
+
+/// How far apart `a` and `b` are going around the circle of residues.
+priv fn distance_mod_q(a: u64, b: u64) -> u64 {
+    let apart = if a > b { a - b } else { b - a }
+    if apart > Q / 2 { Q - apart } else { apart }
+}
+
+test "the constants are what their names say" {
+    assert Q_RECIPROCAL == (1 << Q_RECIPROCAL_BITS) / Q
+    assert HALF_Q == Q / 2
+}
+
+test "div_rem_q agrees with division on every 16-bit input" {
+    for x in 0..65536 {
+        assert div_rem_q(x) == (x / Q, x % Q)
+    }
+}
+
+test "div_rem_q agrees with division around every kind of boundary" {
+    // Just below, at and just above multiples of q, across the 32-bit range.
+    for step in 0..2000 {
+        let multiple = step * 645 * Q
+        for x in [multiple - (if multiple > 0 { 1 } else { 0 }), multiple, multiple + 1, multiple + Q - 1] {
+            assert x < (1 << 32)
+            assert div_rem_q(x) == (x / Q, x % Q)
+        }
+    }
+    let largest: u64 = (1 << 32) - 1
+    assert div_rem_q(largest) == (largest / Q, largest % Q)
+    assert div_rem_q(0) == (0, 0)
+}
+
+test "div_rem_q agrees with division on random 32-bit inputs" (seed: u64) {
+    let random = std.rand.stream_bytes(seed, 4000)
+    for i in 0..1000 {
+        let x = random[4 * i].to_u64() | (random[4 * i + 1].to_u64() << 8) |
+            (random[4 * i + 2].to_u64() << 16) | (random[4 * i + 3].to_u64() << 24)
+        assert div_rem_q(x) == (x / Q, x % Q)
+    }
+}
+
+test "add, sub and mul agree with plain modular arithmetic" (seed: u64) {
+    // Every pair would be eleven million; walk a different slice per seed and
+    // always include the ends of the range.
+    let ends: [u64; 4] = [0, 1, Q - 2, Q - 1]
+    for i in 0..400 {
+        let a = if i < 4 { ends[i] } else { (seed * 1009 + i * 7919) % Q }
+        for j in 0..400 {
+            let b = if j < 4 { ends[j] } else { (seed * 2003 + j * 104729) % Q }
+            assert fq_add(a.to_u16(), b.to_u16()).to_u64() == (a + b) % Q
+            assert fq_sub(a.to_u16(), b.to_u16()).to_u64() == (a + Q - b) % Q
+            assert fq_mul(a.to_u16(), b.to_u16()).to_u64() == (a * b) % Q
+        }
+    }
+}
+
+test "compress agrees with the definition for every input and width" {
+    for d in [1u64, 4, 5, 10, 11] {
+        for x in 0..Q {
+            assert compress(d, x.to_u16()).to_u64() == compress_by_division(d, x)
+        }
+    }
+}
+
+test "decompress agrees with the definition for every input and width" {
+    for d in [1u64, 4, 5, 10, 11] {
+        for y in 0..(1 << d) {
+            assert decompress(d, y.to_u16()).to_u64() == (2 * y * Q + (1 << d)) / (2 << d)
+        }
+    }
+}
+
+test "compressing a decompressed value returns it" {
+    for d in [1u64, 4, 5, 10, 11] {
+        for y in 0..(1 << d) {
+            assert compress(d, decompress(d, y.to_u16())).to_u64() == y
+        }
+    }
+}
+
+test "decompressing a compressed value lands within the rounding error" {
+    // FIPS 203 §4.2.1: the round trip moves a value by at most round(q / 2^(d+1)).
+    for d in [1u64, 4, 5, 10, 11] {
+        let allowed = (2 * Q + (2 << d)) / (4 << d)
+        for x in 0..Q {
+            let back = decompress(d, compress(d, x.to_u16())).to_u64()
+            assert distance_mod_q(x, back) <= allowed
+        }
+    }
+}
+
+test "one bit compresses to the nearer of 0 and q/2" {
+    assert decompress(1, 0) == 0
+    assert decompress(1, 1) == 1665
+    assert compress(1, 0) == 0
+    assert compress(1, 832) == 0
+    assert compress(1, 833) == 1
+    assert compress(1, 1665) == 1
+    assert compress(1, 2496) == 1
+    assert compress(1, 2497) == 0
+    assert compress(1, 3328) == 0
+}

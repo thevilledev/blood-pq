@@ -1,0 +1,218 @@
+/// X-Wing: a hybrid key-encapsulation mechanism that runs ML-KEM-768 and
+/// X25519 side by side (draft-connolly-cfrg-xwing-kem).
+///
+/// The shared secret is safe as long as either of the two holds: ML-KEM-768
+/// against a quantum computer, X25519 in case ML-KEM turns out to be weak.
+///
+/// The receiver keeps a 32-byte decapsulation key and publishes the matching
+/// encapsulation key. The sender calls [[encapsulate]] with it and gets a
+/// ciphertext to send plus a 32-byte shared secret. The receiver calls
+/// [[decapsulate]] on the ciphertext and gets the same 32 bytes.
+///
+/// EARLY and UNAUDITED. See `docs/security.md` before relying on it.
+namespace xwing
+
+/// Bytes in a decapsulation key. It is a seed; everything else is derived.
+pub const DECAPS_KEY_LEN: u64 = 32
+
+/// Bytes in an encapsulation key: an ML-KEM-768 key, then an X25519 key.
+pub const ENCAPS_KEY_LEN: u64 = 1216
+
+/// Bytes in a ciphertext: an ML-KEM-768 ciphertext, then an X25519 key.
+pub const CIPHERTEXT_LEN: u64 = 1120
+
+/// Bytes in the shared secret.
+pub const SHARED_SECRET_LEN: u64 = 32
+
+/// Why an input was refused. Both are facts about public bytes and reveal
+/// nothing about a secret.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No honest key generation produced this encapsulation key: its
+    /// ML-KEM-768 part holds a number that is not below q, or its X25519 part
+    /// is a low-order point.
+    BadEncapsKey
+    /// The X25519 part of the ciphertext is a low-order point, which no
+    /// honest sender produces.
+    BadCiphertext
+}
+
+/// What [[encapsulate]] produces.
+pub struct Encapsulation {
+    /// Public. Send it to the owner of the encapsulation key.
+    pub ciphertext: [u8; 1120]
+    /// Secret. The other side recovers the same bytes from the ciphertext.
+    pub shared_secret: [u8; 32]
+}
+
+/// Where the ML-KEM-768 part ends in an encapsulation key and in a ciphertext.
+priv const MLKEM_ENCAPS_KEY_LEN: u64 = 1184
+priv const MLKEM_CIPHERTEXT_LEN: u64 = 1088
+
+/// Mixed into every shared secret so that X-Wing secrets are never mistaken
+/// for those of another scheme. The six bytes draw an X-wing: `\./` over `/^\`.
+priv const LABEL: [u8; 6] = [0x5cu8, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c]
+
+/// The X25519 base point, u = 9.
+priv const X25519_BASE: [u8; 32] = [
+    9u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// A decapsulation key expanded into the two key pairs it stands for.
+priv struct ExpandedKey {
+    mlkem: mlkem.KeyPair
+    x25519_secret: [u8; 32]
+    x25519_public: [u8; 32]
+}
+
+/// Makes a new decapsulation key from the system's random source.
+pub fn generate_decaps_key() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let decaps_key: [u8; 32] = [0u8; 32]
+    random_fill(mut decaps_key)?
+    decaps_key
+}
+
+/// The encapsulation key that belongs to a decapsulation key. Safe to publish.
+pub fn encaps_key(decaps_key: [u8; 32]) -> [u8; 1216] {
+    let expanded = expand(decaps_key)
+    let key: [u8; 1216] = [0u8; 1216]
+    copy_bytes(mut key[0..MLKEM_ENCAPS_KEY_LEN], expanded.mlkem.encaps_key)
+    copy_bytes(mut key[MLKEM_ENCAPS_KEY_LEN..ENCAPS_KEY_LEN], expanded.x25519_public)
+    wipe(mut expanded)
+    key
+}
+
+/// Makes a shared secret and the ciphertext that carries it to the owner of
+/// `encaps_key`.
+///
+/// Fails with `.BadEncapsKey` if the ML-KEM part of the key is not well-formed
+/// or the X25519 part is a low-order point.
+pub fn encapsulate(encaps_key: [u8; 1216]) -> Encapsulation
+    needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let eseed: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut eseed)
+    random_fill(mut eseed)?
+    encapsulate_deterministic(encaps_key, eseed)?
+}
+
+/// [[encapsulate]] with the 64 random bytes supplied by the caller: the first
+/// 32 go to ML-KEM-768 and the last 32 become the one-time X25519 secret.
+///
+/// This exists for known-answer tests. `eseed` must be secret, uniformly
+/// random, and never reused: use [[encapsulate]] unless you have a reason not to.
+pub fn encapsulate_deterministic(encaps_key: [u8; 1216], eseed: [u8; 64]) -> Encapsulation
+    fails { Error } {
+    let mlkem_key = encaps_key[0..MLKEM_ENCAPS_KEY_LEN]
+    let x25519_key = array32(encaps_key[MLKEM_ENCAPS_KEY_LEN..ENCAPS_KEY_LEN])
+
+    let sent = try {
+        mlkem.encapsulate_deterministic(.Mlkem768, mlkem_key, array32(eseed[0..32]))?
+    } catch { _ => fail Error.BadEncapsKey }
+
+    let ephemeral = array32(eseed[32..64])
+    defer std.mem.volatile_zero(mut ephemeral)
+    let ct_x = std.crypto.x25519(ephemeral, X25519_BASE)
+    let ss_x = x25519_shared(ephemeral, x25519_key) ?? {
+        std.mem.volatile_zero(mut sent.shared_secret)
+        fail Error.BadEncapsKey
+    }
+
+    let ciphertext: [u8; 1120] = [0u8; 1120]
+    copy_bytes(mut ciphertext[0..MLKEM_CIPHERTEXT_LEN], sent.ciphertext)
+    copy_bytes(mut ciphertext[MLKEM_CIPHERTEXT_LEN..CIPHERTEXT_LEN], ct_x)
+    let shared_secret = combine(sent.shared_secret, ss_x, ct_x, x25519_key)
+
+    std.mem.volatile_zero(mut ss_x)
+    std.mem.volatile_zero(mut sent.shared_secret)
+    Encapsulation { ciphertext, shared_secret }
+}
+
+/// Recovers the shared secret from a ciphertext.
+///
+/// A ciphertext that was damaged, forged, or made for a different key yields
+/// a secret that looks random and matches nothing the sender holds, with no
+/// error. So do not take a result as proof the ciphertext was genuine.
+///
+/// Fails with `.BadCiphertext` only if the X25519 part of the ciphertext is a
+/// low-order point.
+pub fn decapsulate(decaps_key: [u8; 32], ciphertext: [u8; 1120]) -> [u8; 32] fails { Error } {
+    let expanded = expand(decaps_key)
+    defer wipe(mut expanded)
+    let ct_x = array32(ciphertext[MLKEM_CIPHERTEXT_LEN..CIPHERTEXT_LEN])
+    let ss_x = x25519_shared(expanded.x25519_secret, ct_x) ?? fail Error.BadCiphertext
+
+    // The key was just generated and the length is fixed by the type, so
+    // ML-KEM has nothing to refuse here.
+    let ss_m = mlkem.decapsulate(.Mlkem768, expanded.mlkem.decaps_key, ciphertext[0..MLKEM_CIPHERTEXT_LEN]) ?? [0u8; 32]
+    let shared_secret = combine(ss_m, ss_x, ct_x, expanded.x25519_public)
+
+    std.mem.volatile_zero(mut ss_m)
+    std.mem.volatile_zero(mut ss_x)
+    shared_secret
+}
+
+/// X25519 key agreement that refuses low-order points.
+///
+/// There are a handful of such points, all publicly known. Each sends every
+/// secret to the same all-zero result, so that half of the hybrid would add
+/// nothing. `.None` says the peer's value was one of them.
+priv fn x25519_shared(secret: [u8; 32], peer: [u8; 32]) -> Option<[u8; 32]> {
+    try { .Some(std.crypto.x25519_shared(secret, peer)?) } catch { std.crypto.X25519Error.LowOrderPoint => .None }
+}
+
+/// Stretches the 32-byte decapsulation key to 96 bytes with SHAKE256: 64 for
+/// the ML-KEM-768 seed and 32 for the X25519 secret.
+priv fn expand(decaps_key: [u8; 32]) -> ExpandedKey {
+    let stretched: [u8; 96] = [0u8; 96]
+    std.crypto.shake256_into(decaps_key, mut stretched)
+    let mlkem_seed: [u8; 64] = [0u8; 64]
+    copy_bytes(mut mlkem_seed, stretched[0..64])
+    let x25519_secret = array32(stretched[64..96])
+    let expanded = ExpandedKey {
+        mlkem: mlkem.keygen_from_seed(.Mlkem768, mlkem_seed),
+        x25519_secret,
+        x25519_public: std.crypto.x25519(x25519_secret, X25519_BASE),
+    }
+    std.mem.volatile_zero(mut stretched)
+    std.mem.volatile_zero(mut mlkem_seed)
+    expanded
+}
+
+/// The shared secret: SHA3-256 over both component secrets, the X25519
+/// ciphertext, the X25519 public key and the label, in that order.
+priv fn combine(ss_m: [u8; 32], ss_x: [u8; 32], ct_x: [u8; 32], pk_x: [u8; 32]) -> [u8; 32] {
+    let hash = std.crypto.Sha3_256.new()
+    hash.update(ss_m)
+    hash.update(ss_x)
+    hash.update(ct_x)
+    hash.update(pk_x)
+    hash.update(LABEL)
+    let shared_secret = hash.finish()
+    hash.wipe()
+    shared_secret
+}
+
+priv fn wipe(mut expanded: ExpandedKey) {
+    std.crypto.Wipe.wipe_in_place(mut expanded.mlkem.decaps_key)
+    std.mem.volatile_zero(mut expanded.x25519_secret)
+}
+
+/// The 32 bytes of `bytes` as an array.
+priv fn array32(bytes: [u8]) -> [u8; 32] requires bytes.len == 32 {
+    let fixed: [u8; 32] = [0u8; 32]
+    copy_bytes(mut fixed, bytes)
+    fixed
+}
+
+/// Copies `src` over `dst`; the two must be the same length.
+priv fn copy_bytes(mut dst: [u8], src: [u8]) requires dst.len == src.len {
+    for i in 0..dst.len() { dst[i] = src[i] }
+}
+
+/// Fills `out` from the system's random source.
+priv fn random_fill(mut out: [u8]) needs { std.sys.Random } fails { std.os.Errno } {
+    let random = std.sys.Random.bytes(out.len())?
+    defer std.crypto.Wipe.wipe_in_place(mut random)
+    if random.len() != out.len() { fail std.os.Errno { code: std.os.EIO } }
+    copy_bytes(mut out, random)
+}

@@ -1,0 +1,54 @@
+/// Arithmetic on integers modulo q = 3329, the field ML-KEM works in.
+///
+/// A field element is a `u16` in `0..q`. Every function here takes elements in
+/// that range and returns elements in that range.
+///
+/// Nothing here uses a division instruction or chooses a path from a value,
+/// because the values are often secret. See `docs/security.md`.
+namespace mlkem
+
+priv const Q: u64 = 3329
+
+/// `floor(q / 2)`, added before dividing to round to the nearest integer.
+priv const HALF_Q: u64 = 1664
+
+/// `floor(2^40 / q)`. Multiplying by this and shifting right by 40 divides by q.
+priv const Q_RECIPROCAL: u64 = 330282856
+priv const Q_RECIPROCAL_BITS: u64 = 40
+
+/// Returns `(x / q, x mod q)` for any `x` below 2^32.
+///
+/// The multiply-and-shift estimate is the true quotient or one less, so the
+/// remainder it leaves is below `2q` and one masked correction finishes it.
+@overflow(wrap)
+priv fn div_rem_q(x: u64) -> (u64, u64) {
+    let quotient = (x * Q_RECIPROCAL) >> Q_RECIPROCAL_BITS
+    let rest = x - quotient * Q
+    // `rest - q` wraps around exactly when `rest` is already below q.
+    let lowered = rest - Q
+    let was_below = std.crypto.ct_mask_u64(lowered >> 63)
+    (quotient + (~was_below & 1), lowered + (Q & was_below))
+}
+
+/// `x mod q` for any `x` below 2^32.
+priv fn fq_reduce(x: u64) -> u16 {
+    let (_, rest) = div_rem_q(x)
+    rest.to_u16()
+}
+
+priv fn fq_add(a: u16, b: u16) -> u16 { fq_reduce(a.to_u64() + b.to_u64()) }
+
+priv fn fq_sub(a: u16, b: u16) -> u16 { fq_reduce(a.to_u64() + Q - b.to_u64()) }
+
+priv fn fq_mul(a: u16, b: u16) -> u16 { fq_reduce(a.to_u64() * b.to_u64()) }
+
+/// Compress_d (FIPS 203 §4.2.1): `round(x * 2^d / q) mod 2^d`, halves rounded up.
+priv fn compress(d: u64, x: u16) -> u16 {
+    let (quotient, _) = div_rem_q((x.to_u64() << d) + HALF_Q)
+    (quotient & ((1 << d) - 1)).to_u16()
+}
+
+/// Decompress_d (FIPS 203 §4.2.1): `round(y * q / 2^d)`, halves rounded up.
+priv fn decompress(d: u64, y: u16) -> u16 {
+    ((y.to_u64() * Q + (1 << (d - 1))) >> d).to_u16()
+}

@@ -1,0 +1,7 @@
+/// End-to-end example: a client and a server open an encrypted session with X-Wing.
+Package {
+    name: "hybrid-session"
+    entry: "hybrid_session.main"
+    caps: [.Random, .Stdio]
+    deps: [Dep { name: "xwing", source: .Path { path: "../../xwing" }, caps: [.Random] }]
+}

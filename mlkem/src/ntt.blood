@@ -1,0 +1,105 @@
+/// Polynomials and the number-theoretic transform (FIPS 203 §4.3).
+///
+/// A polynomial is `[u16; 256]`: 256 field elements, lowest power first. The
+/// same type holds a polynomial in its ordinary form and in its transformed
+/// ("NTT") form; names ending in `_hat` are in NTT form, as in the standard.
+namespace mlkem
+
+priv const N: u64 = 256
+
+priv const POLY_ZERO: [u16; 256] = [0u16; 256]
+
+/// `17^BitRev7(i) mod q`: the powers of the root of unity 17, in the order the
+/// transform uses them. `tools/vectors.py --tables` prints this and `GAMMAS`.
+priv const ZETAS: [u16; 128] = [
+    1u16, 1729, 2580, 3289, 2642,  630, 1897,  848, 1062, 1919,  193,  797, 2786, 3260,  569, 1746,
+     296, 2447, 1339, 1476, 3046,   56, 2240, 1333, 1426, 2094,  535, 2882, 2393, 2879, 1974,  821,
+     289,  331, 3253, 1756, 1197, 2304, 2277, 2055,  650, 1977, 2513,  632, 2865,   33, 1320, 1915,
+    2319, 1435,  807,  452, 1438, 2868, 1534, 2402, 2647, 2617, 1481,  648, 2474, 3110, 1227,  910,
+      17, 2761,  583, 2649, 1637,  723, 2288, 1100, 1409, 2662, 3281,  233,  756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847,  952, 1461, 2687,  939, 2308, 2437, 2388,  733, 2337,  268,  641,
+    1584, 2298, 2037, 3220,  375, 2549, 2090, 1645, 1063,  319, 2773,  757, 2099,  561, 2466, 2594,
+    2804, 1092,  403, 1026, 1143, 2150, 2775,  886, 1722, 1212, 1874, 1029, 2110, 2935,  885, 2154,
+]
+
+/// `17^(2 * BitRev7(i) + 1) mod q`: pair `i` of an NTT-form polynomial is a
+/// remainder modulo `X^2 - GAMMAS[i]`.
+priv const GAMMAS: [u16; 128] = [
+    17u16, 3312, 2761,  568,  583, 2746, 2649,  680, 1637, 1692,  723, 2606, 2288, 1041, 1100, 2229,
+    1409, 1920, 2662,  667, 3281,   48,  233, 3096,  756, 2573, 2156, 1173, 3015,  314, 3050,  279,
+    1703, 1626, 1651, 1678, 2789,  540, 1789, 1540, 1847, 1482,  952, 2377, 1461, 1868, 2687,  642,
+     939, 2390, 2308, 1021, 2437,  892, 2388,  941,  733, 2596, 2337,  992,  268, 3061,  641, 2688,
+    1584, 1745, 2298, 1031, 2037, 1292, 3220,  109,  375, 2954, 2549,  780, 2090, 1239, 1645, 1684,
+    1063, 2266,  319, 3010, 2773,  556,  757, 2572, 2099, 1230,  561, 2768, 2466,  863, 2594,  735,
+    2804,  525, 1092, 2237,  403, 2926, 1026, 2303, 1143, 2186, 2150, 1179, 2775,  554,  886, 2443,
+    1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300, 2110, 1219, 2935,  394,  885, 2444, 2154, 1175,
+]
+
+/// `128^-1 mod q`, the scaling that ends the inverse transform.
+priv const INVERSE_OF_128: u16 = 3303
+
+/// Algorithm 9: transforms `f` into NTT form, in place.
+///
+/// Layer `l` splits the polynomial into `2^l` blocks of `2 * len` coefficients
+/// and uses `ZETAS[2^l + block]`, which is the standard's running index `i`.
+priv fn ntt(mut f: [u16; 256]) {
+    for layer in 0..7 {
+        let len: u64 = 128 >> layer
+        for block in 0..(1 << layer) {
+            let start: u64 = 2 * len * block
+            let zeta = ZETAS[(1 << layer) + block]
+            for j in start..start + len {
+                let t = fq_mul(zeta, f[j + len])
+                f[j + len] = fq_sub(f[j], t)
+                f[j] = fq_add(f[j], t)
+            }
+        }
+    }
+}
+
+/// Algorithm 10: transforms `f_hat` back out of NTT form, in place.
+///
+/// Undoes the layers of [[ntt]] last to first, walking `ZETAS` downward.
+priv fn ntt_inverse(mut f: [u16; 256]) {
+    for step in 0..7 {
+        let layer: u64 = 6 - step
+        let len: u64 = 128 >> layer
+        for block in 0..(1 << layer) {
+            let start: u64 = 2 * len * block
+            let zeta = ZETAS[(2 << layer) - 1 - block]
+            for j in start..start + len {
+                let t = f[j]
+                f[j] = fq_add(t, f[j + len])
+                f[j + len] = fq_mul(zeta, fq_sub(f[j + len], t))
+            }
+        }
+    }
+    for j in 0..N { f[j] = fq_mul(f[j], INVERSE_OF_128) }
+}
+
+/// Algorithms 11 and 12: the product of two polynomials in NTT form.
+///
+/// Each pair of coefficients is multiplied as a degree-one polynomial modulo
+/// `X^2 - GAMMAS[i]`.
+priv fn multiply_ntts(f: [u16; 256], g: [u16; 256]) -> [u16; 256] {
+    let h = POLY_ZERO
+    for i in 0..128 {
+        let a0 = f[2 * i]
+        let a1 = f[2 * i + 1]
+        let b0 = g[2 * i]
+        let b1 = g[2 * i + 1]
+        h[2 * i] = fq_add(fq_mul(a0, b0), fq_mul(fq_mul(a1, b1), GAMMAS[i]))
+        h[2 * i + 1] = fq_add(fq_mul(a0, b1), fq_mul(a1, b0))
+    }
+    h
+}
+
+/// `f += g`.
+priv fn poly_add(mut f: [u16; 256], g: [u16; 256]) {
+    for i in 0..N { f[i] = fq_add(f[i], g[i]) }
+}
+
+/// `f -= g`.
+priv fn poly_sub(mut f: [u16; 256], g: [u16; 256]) {
+    for i in 0..N { f[i] = fq_sub(f[i], g[i]) }
+}

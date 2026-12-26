@@ -1,0 +1,100 @@
+/// Tests for the byte encodings.
+namespace mlkem
+
+priv const WIDTHS: [u64; 6] = [1, 4, 5, 10, 11, 12]
+
+/// A polynomial whose coefficients each fit in `d` bits (and are below q).
+priv fn random_poly_of_width(d: u64, stream: u64) -> [u16; 256] {
+    let f = random_poly(stream)
+    if d < 12 {
+        for i in 0..N { f[i] = f[i] & ((1u16 << d.to_u16()) - 1) }
+    }
+    f
+}
+
+test "decoding an encoding returns the polynomial, for every width" (seed: u64) {
+    for d in WIDTHS {
+        let f = random_poly_of_width(d, seed * 10 + d)
+        let bytes: Vec<u8> = Vec.filled(32 * d, 0u8)
+        byte_encode(d, f, mut bytes)
+        assert byte_decode(d, bytes) == f
+    }
+}
+
+test "encoding a decoding returns the bytes, for widths below twelve" (seed: u64) {
+    for d in [1u64, 4, 5, 10, 11] {
+        let bytes = std.rand.stream_bytes(seed * 10 + d + 500, 32 * d)
+        let again: Vec<u8> = Vec.filled(32 * d, 0u8)
+        byte_encode(d, byte_decode(d, bytes), mut again)
+        assert again == bytes
+    }
+}
+
+test "bits are packed lowest first" {
+    // 0x123 then 0x456 at twelve bits each: 23, then 1 and 6, then 45.
+    let f = POLY_ZERO
+    f[0] = 0x123
+    f[1] = 0x456
+    f[255] = 0xabc
+    let bytes: [u8; 384] = [0u8; 384]
+    byte_encode(12, f, mut bytes)
+    assert std.enc.hex_str(bytes[0..4]) == "23614500"
+    assert std.enc.hex_str(bytes[381..384]) == "00c0ab"
+
+    // One bit per coefficient: coefficient i is bit i % 8 of byte i / 8.
+    let bits = POLY_ZERO
+    bits[0] = 1
+    bits[9] = 1
+    bits[255] = 1
+    let packed: [u8; 32] = [0u8; 32]
+    byte_encode(1, bits, mut packed)
+    assert packed[0] == 0x01 && packed[1] == 0x02 && packed[31] == 0x80
+
+    // Five bits: 31 then 1 gives 0b001_11111 and 0b000000_00.
+    let fives = POLY_ZERO
+    fives[0] = 31
+    fives[1] = 1
+    let five_bytes: [u8; 160] = [0u8; 160]
+    byte_encode(5, fives, mut five_bytes)
+    assert five_bytes[0] == 0x3f && five_bytes[1] == 0x00
+}
+
+test "twelve-bit values at or above q are reduced when decoding" {
+    let bytes: [u8; 384] = [0xffu8; 384]
+    let f = byte_decode(12, bytes)
+    for i in 0..N { assert f[i] == 4095 - 3329 }
+
+    // q itself, 0xd01, decodes to zero.
+    let at_q: [u8; 384] = [0u8; 384]
+    at_q[0] = 0x01
+    at_q[1] = 0x0d
+    assert byte_decode(12, at_q) == POLY_ZERO
+}
+
+test "compressing and encoding match the reference for every ciphertext width" {
+    let rho = bytes32_of("d299db5e46ed35dcf81d006d0c692f28094d486bda40a6006b80e5a9b363dd50")
+    let f = sample_ntt(rho, 1, 2)
+    let want: [str; 5] = [
+        "7c39723605cecb127e58778ebdca5681f7c796ca62fe6783bd209dd9fd378016",
+        "386b2be0d6eaaac2dc2def72d448f1ca88a1d8a74204004e1603468eeed91b38",
+        "9dbe5b70327d3c8d011c031000c6d96cca18618aaba9d000fe0ebe32410dd596",
+        "46ed96494adf4a474659a8f9f493cc237b2365cbe71649fc2e6f845cb4a73a11",
+        "631b04774b98bde7f64dac7d0a7bd9e76e8bdd282a3e57f158a47541471f8eb8",
+    ]
+    let widths: [u64; 5] = [1, 4, 5, 10, 11]
+    for n in 0..5 {
+        let d = widths[n]
+        let bytes: Vec<u8> = Vec.filled(32 * d, 0u8)
+        byte_encode(d, poly_compress(d, f), mut bytes)
+        assert sha3_hex(bytes) == want[n]
+    }
+}
+
+test "a message survives being spread over a polynomial and read back" (seed: u64) {
+    let m = std.rand.stream_bytes(seed + 900, 32)
+    let spread = poly_decompress(1, byte_decode(1, m))
+    for i in 0..N { assert spread[i] == 0 || spread[i] == 1665 }
+    let back: [u8; 32] = [0u8; 32]
+    byte_encode(1, poly_compress(1, spread), mut back)
+    assert back == m
+}

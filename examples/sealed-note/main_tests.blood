@@ -1,0 +1,45 @@
+/// Tests for the example's sealing and opening.
+namespace sealed_note
+
+/// The key pair that belongs to the seed made of 64 copies of `fill`.
+fn fixed_keys(fill: u8) -> mlkem.KeyPair { mlkem.keygen_from_seed(SET, [fill; 64]) }
+
+test "a sealed note opens with the matching key" {
+    let bob = fixed_keys(1)
+    provide { std.sys.Random.Live } {
+        let sealed = seal(bob.encaps_key, "hello")?
+        assert sealed.kem_ciphertext.len() == SET.ciphertext_len()
+        assert open(bob.decaps_key, sealed)? == "hello"
+    }
+}
+
+test "sealing the same note twice gives unrelated ciphertexts" {
+    let bob = fixed_keys(1)
+    provide { std.sys.Random.Live } {
+        let first = seal(bob.encaps_key, "hello")?
+        let second = seal(bob.encaps_key, "hello")?
+        assert first.kem_ciphertext != second.kem_ciphertext
+        assert first.encrypted.view_of() != second.encrypted.view_of()
+    }
+}
+
+test "the wrong key and a damaged ciphertext are both rejected" {
+    let bob = fixed_keys(1)
+    let eve = fixed_keys(2)
+    provide { std.sys.Random.Live } {
+        let sealed = seal(bob.encaps_key, "hello")?
+        assert is_rejected(eve.decaps_key, sealed)?
+        assert !is_rejected(bob.decaps_key, sealed)?
+
+        let damaged = SealedNote { kem_ciphertext: sealed.kem_ciphertext.clone(), encrypted: sealed.encrypted.clone() }
+        let last = damaged.kem_ciphertext.len() - 1
+        damaged.kem_ciphertext[last] = damaged.kem_ciphertext[last] ^ 0x80
+        assert is_rejected(bob.decaps_key, damaged)?
+    }
+}
+
+test "the same shared secret always gives the same cipher key" {
+    let secret: [u8; 32] = [7u8; 32]
+    assert note_key(secret)? == note_key(secret)?
+    assert note_key(secret)? != note_key([8u8; 32])?
+}

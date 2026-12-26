@@ -1,0 +1,170 @@
+/// End-to-end example: a client opens an encrypted session with a server whose
+/// X-Wing key it already knows, and the two exchange a request and a reply.
+///
+///     blood run hybrid_session.main
+///
+/// The steps are the ones a real protocol takes:
+///
+/// 1. The server makes a decapsulation key once and publishes the
+///    encapsulation key.
+/// 2. The client encapsulates to that key and sends the ciphertext.
+/// 3. Both sides now hold the same 32-byte secret. Each derives two cipher
+///    keys from it with HKDF, one per direction.
+/// 4. Requests and replies are encrypted with ChaCha20-Poly1305.
+///
+/// What this leaves out on purpose: the client has to know the server's key is
+/// genuine, so a real protocol signs or pins it. The server learns nothing
+/// about who the client is. And one long-lived server key means no forward
+/// secrecy: a protocol that needs it uses a fresh key pair per session.
+namespace hybrid_session
+
+/// Says what the keys are for. Changing it gives unrelated keys.
+const PROTOCOL_LABEL: str = "blood-pq hybrid-session example v1"
+
+/// One cipher key per direction, so a message can never be played back to the
+/// side that sent it.
+@derive(Copy)
+struct SessionKeys {
+    client_to_server: [u8; 32]
+    server_to_client: [u8; 32]
+}
+
+/// What the client holds after its first step.
+struct ClientStart {
+    /// Goes to the server.
+    ciphertext: [u8; 1120]
+    keys: SessionKeys
+}
+
+/// Both cipher keys for one session.
+///
+/// The server's key and the ciphertext are hashed into the derivation, so keys
+/// agreed in one session are useless in any other.
+fn session_keys(shared_secret: [u8; 32], server_key: [u8; 1216], ciphertext: [u8; 1120]) -> SessionKeys
+    fails { std.crypto.HkdfError } {
+    let transcript = std.crypto.Sha3_256.new()
+    transcript.update(server_key)
+    transcript.update(ciphertext)
+    let prk = std.crypto.hkdf_sha256_extract(transcript.finish(), shared_secret)
+    defer std.mem.volatile_zero(mut prk)
+
+    let keys = SessionKeys { client_to_server: [0u8; 32], server_to_client: [0u8; 32] }
+    std.crypto.hkdf_sha256_expand_into(prk, "$PROTOCOL_LABEL, client to server", mut keys.client_to_server)?
+    std.crypto.hkdf_sha256_expand_into(prk, "$PROTOCOL_LABEL, server to client", mut keys.server_to_client)?
+    keys
+}
+
+/// The client's first step: a ciphertext for the server and the session keys.
+fn client_start(server_key: [u8; 1216]) -> ClientStart needs { std.sys.Random }
+    fails { xwing.Error, std.crypto.HkdfError, std.os.Errno } {
+    let sent = xwing.encapsulate(server_key)?
+    defer std.mem.volatile_zero(mut sent.shared_secret)
+    ClientStart { ciphertext: sent.ciphertext, keys: session_keys(sent.shared_secret, server_key, sent.ciphertext)? }
+}
+
+/// The server's first step: the session keys that belong to a ciphertext.
+fn server_accept(decaps_key: [u8; 32], ciphertext: [u8; 1120]) -> SessionKeys
+    fails { xwing.Error, std.crypto.HkdfError } {
+    let shared_secret = xwing.decapsulate(decaps_key, ciphertext)?
+    defer std.mem.volatile_zero(mut shared_secret)
+    session_keys(shared_secret, xwing.encaps_key(decaps_key), ciphertext)?
+}
+
+/// Encrypts the first message sent under `key`.
+///
+/// Each key here encrypts one message, so the nonce is fixed. A session with
+/// more messages per direction counts them and uses the count as the nonce.
+fn seal(key: [u8; 32], message: str) -> std.bytes.Bytes fails { std.crypto.AeadSealError } {
+    let nonce: [u8; 12] = [0u8; 12]
+    let sealed = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key, nonce, PROTOCOL_LABEL, message, mut sealed)?
+    sealed
+}
+
+/// Decrypts the first message sent under `key`. A message sealed under any
+/// other key fails with `.BadTag`.
+fn open(key: [u8; 32], sealed: [u8]) -> str fails { std.crypto.AeadOpenError, std.Malformed } {
+    let nonce: [u8; 12] = [0u8; 12]
+    let message = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(key, nonce, PROTOCOL_LABEL, sealed, mut message)?
+    message.to_str()?
+}
+
+/// Whether `open` refuses `sealed` because it does not authenticate.
+fn is_rejected(key: [u8; 32], sealed: [u8]) -> bool fails { std.crypto.AeadOpenError, std.Malformed } {
+    try {
+        let _ = open(key, sealed)?
+        false
+    } catch { std.crypto.AeadOpenError.BadTag => true, _ => ? }
+}
+
+/// Prints one line.
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+/// The first bytes of `bytes` as hex, with the total length.
+fn preview(bytes: [u8]) -> str { "${std.enc.hex_str(bytes[0..16])}... (${bytes.len()} bytes)" }
+
+/// The whole conversation.
+fn run() needs { std.sys.Random, std.sys.Stdio }
+    fails { xwing.Error, std.crypto.HkdfError, std.crypto.AeadSealError, std.crypto.AeadOpenError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    say("1. The server makes a key and publishes the encapsulation key.")?
+    let server_secret = xwing.generate_decaps_key()?
+    let server_key = xwing.encaps_key(server_secret)
+    say("   Encapsulation key: ${preview(server_key)}")?
+    say("   Decapsulation key: kept secret (${xwing.DECAPS_KEY_LEN} bytes)")?
+
+    say("2. The client encapsulates to it and sends the ciphertext.")?
+    let client = client_start(server_key)?
+    say("   Ciphertext:        ${preview(client.ciphertext)}")?
+
+    say("3. Both sides derive the session keys.")?
+    let server = server_accept(server_secret, client.ciphertext)?
+    let agree = client.keys.client_to_server == server.client_to_server &&
+        client.keys.server_to_client == server.server_to_client
+    say("   The keys match: $agree")?
+
+    say("4. The client sends a request.")?
+    let request = seal(client.keys.client_to_server, "GET /forecast")?
+    say("   On the wire:       ${preview(request)}")?
+    say("   The server reads: ${open(server.client_to_server, request)?}")?
+
+    say("5. The server replies.")?
+    let reply = seal(server.server_to_client, "Sunny, light wind from the west.")?
+    say("   The client reads: ${open(client.keys.server_to_client, reply)?}")?
+
+    say("6. A message cannot be played back to the side that sent it.")?
+    say("   The client rejects its own request: ${is_rejected(client.keys.server_to_client, request)?}")?
+
+    say("7. A ciphertext changed in transit gives the server different keys.")?
+    let tampered = client.ciphertext
+    tampered[xwing.CIPHERTEXT_LEN - 1] = tampered[xwing.CIPHERTEXT_LEN - 1] ^ 1
+    let confused = server_accept(server_secret, tampered)?
+    say("   The server rejects the request: ${is_rejected(confused.client_to_server, request)?}")?
+
+    std.mem.volatile_zero(mut server_secret)
+}
+
+/// Reports why the example stopped and gives the exit status for a failure.
+fn stopped(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hybrid-session: $why")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    try {
+        run()?
+        0
+    } catch {
+        xwing.Error.BadEncapsKey => stopped("the server's encapsulation key is not well-formed"),
+        xwing.Error.BadCiphertext => stopped("the client's ciphertext is not well-formed"),
+        std.crypto.HkdfError.OutputTooLong => stopped("a cipher key is longer than HKDF can produce"),
+        std.crypto.AeadSealError.InputTooLong => stopped("the message is too long to encrypt"),
+        std.crypto.AeadOpenError.BadTag => stopped("the message was not sealed under this key"),
+        std.crypto.AeadOpenError.InputTooLong => stopped("the message is too long to decrypt"),
+        std.os.Errno { code } => stopped("the system gave no random bytes (errno $code)"),
+        std.Malformed { .. } => stopped("the decrypted message is not text"),
+        std.sys.IoError { .. } => 1,
+    }
+}

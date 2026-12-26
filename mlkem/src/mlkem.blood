@@ -1,0 +1,254 @@
+/// ML-KEM, the key-encapsulation mechanism of FIPS 203, in all three sizes.
+///
+/// One side makes a key pair and publishes the encapsulation key. The other
+/// side calls [[encapsulate]] with it and gets a ciphertext to send back plus a
+/// 32-byte shared secret. The first side calls [[decapsulate]] on the
+/// ciphertext and gets the same 32 bytes.
+///
+/// EARLY and UNAUDITED. See `docs/security.md` before relying on it.
+namespace mlkem
+
+/// Which size of ML-KEM to use. Bigger is slower and has larger keys, with a
+/// wider security margin. ML-KEM-768 is the usual choice.
+@derive(Copy, Eq, Show)
+pub enum ParamSet {
+    Mlkem512
+    Mlkem768
+    Mlkem1024
+}
+
+/// Bytes in the seed a key pair is derived from.
+pub const SEED_LEN: u64 = 64
+
+/// Bytes in the shared secret, for every parameter set.
+pub const SHARED_SECRET_LEN: u64 = 32
+
+/// Why an input was refused. Each one means "not well-formed for this
+/// parameter set"; none of them says anything about a secret.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The encapsulation key has the wrong length or holds a number that is
+    /// not below q, so no honest key generation produced it.
+    BadEncapsKey
+    /// The decapsulation key has the wrong length or its stored hash does not
+    /// match the encapsulation key inside it.
+    BadDecapsKey
+    /// The ciphertext has the wrong length.
+    BadCiphertext
+}
+
+/// A freshly made key pair.
+pub struct KeyPair {
+    /// Public. Send it to whoever should encapsulate to you.
+    pub encaps_key: Vec<u8>
+    /// Secret. Keep it, and wipe it when you are done.
+    pub decaps_key: Vec<u8>
+}
+
+/// What [[encapsulate]] produces.
+pub struct Encapsulation {
+    /// Public. Send it to the owner of the encapsulation key.
+    pub ciphertext: Vec<u8>
+    /// Secret. The other side recovers the same bytes from the ciphertext.
+    pub shared_secret: [u8; 32]
+}
+
+/// The standard's name for the set: "ML-KEM-512", "ML-KEM-768" or "ML-KEM-1024".
+pub fn ParamSet.name(set: ParamSet) -> str {
+    match set { .Mlkem512 => "ML-KEM-512", .Mlkem768 => "ML-KEM-768", .Mlkem1024 => "ML-KEM-1024" }
+}
+
+/// Bytes in an encapsulation key: 800, 1184 or 1568.
+pub fn ParamSet.encaps_key_len(set: ParamSet) -> u64 { POLY_BYTES * params_of(set).k + 32 }
+
+/// Bytes in a decapsulation key: 1632, 2400 or 3168.
+pub fn ParamSet.decaps_key_len(set: ParamSet) -> u64 { decaps_key_layout(params_of(set).k).end }
+
+/// Bytes in a ciphertext: 768, 1088 or 1568.
+pub fn ParamSet.ciphertext_len(set: ParamSet) -> u64 {
+    let p = params_of(set)
+    32 * (p.du * p.k + p.dv)
+}
+
+priv fn params_of(set: ParamSet) -> Params {
+    match set {
+        .Mlkem512 => Params { k: 2, eta1: 3, du: 10, dv: 4 },
+        .Mlkem768 => Params { k: 3, eta1: 2, du: 10, dv: 4 },
+        .Mlkem1024 => Params { k: 4, eta1: 2, du: 11, dv: 5 },
+    }
+}
+
+/// Makes a new key pair from the system's random source (Algorithm 19).
+pub fn keygen(set: ParamSet) -> KeyPair needs { std.sys.Random } fails { std.os.Errno } {
+    let seed: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero_slice(mut seed)
+    random_fill(mut seed)?
+    keygen_from_seed(set, seed)
+}
+
+/// Makes the key pair that belongs to a 64-byte seed. The same seed always
+/// gives the same keys, so storing the seed is enough to get the pair back.
+///
+/// The seed is the standard's `d || z` and must come from a cryptographic
+/// random source. Anyone who learns it has the decapsulation key.
+pub fn keygen_from_seed(set: ParamSet, seed: [u8; 64]) -> KeyPair {
+    let encaps_key: Vec<u8> = Vec.filled(set.encaps_key_len(), 0u8)
+    let decaps_key: Vec<u8> = Vec.filled(set.decaps_key_len(), 0u8)
+    keygen_internal(params_of(set), seed[0..32], seed[32..64], mut encaps_key, mut decaps_key)
+    KeyPair { encaps_key, decaps_key }
+}
+
+/// Makes a shared secret and the ciphertext that carries it to the owner of
+/// `encaps_key` (Algorithm 20).
+///
+/// Fails with `.BadEncapsKey` if the key is not well-formed for `set`.
+pub fn encapsulate(set: ParamSet, encaps_key: [u8]) -> Encapsulation
+    needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let m: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero_slice(mut m)
+    random_fill(mut m)?
+    encapsulate_deterministic(set, encaps_key, m)?
+}
+
+/// [[encapsulate]] with the 32 random bytes supplied by the caller.
+///
+/// This exists for known-answer tests and for protocols that derive `m`
+/// themselves. `m` must be secret, uniformly random, and never reused: use
+/// [[encapsulate]] unless you have a reason not to.
+pub fn encapsulate_deterministic(set: ParamSet, encaps_key: [u8], m: [u8; 32]) -> Encapsulation
+    fails { Error } {
+    check_encaps_key(set, encaps_key)?
+    let ciphertext: Vec<u8> = Vec.filled(set.ciphertext_len(), 0u8)
+    let shared_secret = encaps_internal(params_of(set), encaps_key, m, mut ciphertext)
+    Encapsulation { ciphertext, shared_secret }
+}
+
+/// Recovers the shared secret from a ciphertext (Algorithm 21).
+///
+/// Fails only when an input is not well-formed for `set`. A ciphertext of the
+/// right length that was damaged or forged does not fail: it yields a secret
+/// that looks random and matches nothing the sender holds. That is deliberate,
+/// so do not expect an error to tell you a ciphertext was wrong; the two sides
+/// simply end up with different secrets.
+pub fn decapsulate(set: ParamSet, decaps_key: [u8], ciphertext: [u8]) -> [u8; 32] fails { Error } {
+    check_decaps_key(set, decaps_key)?
+    if ciphertext.len() != set.ciphertext_len() { fail Error.BadCiphertext }
+    decaps_internal(params_of(set), decaps_key, ciphertext)
+}
+
+/// Checks that `encaps_key` is well-formed for `set` (FIPS 203 §7.2): the
+/// right length, and every 12-bit number in it below q.
+pub fn check_encaps_key(set: ParamSet, encaps_key: [u8]) fails { Error } {
+    if encaps_key.len() != set.encaps_key_len() { fail Error.BadEncapsKey }
+    // A number is below q exactly when decoding and re-encoding returns it.
+    let again: [u8; 384] = [0u8; 384]
+    for i in 0..params_of(set).k {
+        let encoded = encaps_key[POLY_BYTES * i..POLY_BYTES * (i + 1)]
+        byte_encode(12, byte_decode(12, encoded), mut again)
+        if !std.crypto.ct_eq(again, encoded) { fail Error.BadEncapsKey }
+    }
+}
+
+/// Checks that `decaps_key` is well-formed for `set` (FIPS 203 §7.3): the
+/// right length, and the hash stored in it matches the encapsulation key
+/// stored in it. This catches a key that was truncated or damaged in storage.
+pub fn check_decaps_key(set: ParamSet, decaps_key: [u8]) fails { Error } {
+    if decaps_key.len() != set.decaps_key_len() { fail Error.BadDecapsKey }
+    let at = decaps_key_layout(params_of(set).k)
+    let ek_hash = std.crypto.sha3_256(decaps_key[at.ek..at.hash])
+    if !std.crypto.ct_eq(ek_hash, decaps_key[at.hash..at.z]) { fail Error.BadDecapsKey }
+}
+
+/// Where the parts of a decapsulation key start. In order they are the K-PKE
+/// decryption key, the encapsulation key, its SHA3-256 hash, and `z`, the
+/// secret that stand-in shared secrets are derived from.
+@derive(Copy)
+priv struct DecapsKeyLayout {
+    ek: u64
+    hash: u64
+    z: u64
+    end: u64
+}
+
+priv fn decaps_key_layout(k: u64) -> DecapsKeyLayout {
+    let ek = POLY_BYTES * k
+    let hash = ek + POLY_BYTES * k + 32
+    DecapsKeyLayout { ek, hash, z: hash + 32, end: hash + 64 }
+}
+
+/// Algorithm 16, ML-KEM.KeyGen_internal: writes both keys from the two halves
+/// of the seed.
+priv fn keygen_internal(p: Params, d: [u8], z: [u8], mut ek: [u8], mut dk: [u8]) {
+    let at = decaps_key_layout(p.k)
+    kpke_keygen(p, d, mut ek, mut dk[0..at.ek])
+    copy_bytes(mut dk[at.ek..at.hash], ek)
+    copy_bytes(mut dk[at.hash..at.z], std.crypto.sha3_256(ek))
+    copy_bytes(mut dk[at.z..at.end], z)
+}
+
+/// Algorithm 17, ML-KEM.Encaps_internal: writes the ciphertext to `c` and
+/// returns the shared secret.
+priv fn encaps_internal(p: Params, ek: [u8], m: [u8; 32], mut c: [u8]) -> [u8; 32] {
+    // (K, r) = G(m || H(ek))
+    let g_input: [u8; 64] = [0u8; 64]
+    copy_bytes(mut g_input[0..32], m)
+    copy_bytes(mut g_input[32..64], std.crypto.sha3_256(ek))
+    let key_and_r = std.crypto.sha3_512(g_input)
+    kpke_encrypt(p, ek, m, key_and_r[32..64], mut c)
+
+    let shared_secret: [u8; 32] = [0u8; 32]
+    copy_bytes(mut shared_secret, key_and_r[0..32])
+    std.mem.volatile_zero_slice(mut g_input)
+    std.mem.volatile_zero_slice(mut key_and_r)
+    shared_secret
+}
+
+/// Algorithm 18, ML-KEM.Decaps_internal.
+///
+/// Decrypts, then encrypts the result again and compares. If the ciphertext is
+/// not the one an honest sender would have produced, the real secret is
+/// swapped for one derived from `z` and the ciphertext, without branching.
+priv fn decaps_internal(p: Params, dk: [u8], c: [u8]) -> [u8; 32] {
+    let at = decaps_key_layout(p.k)
+    let dk_pke = dk[0..at.ek]
+    let ek = dk[at.ek..at.hash]
+    let h = dk[at.hash..at.z]
+    let z = dk[at.z..at.end]
+
+    let m = kpke_decrypt(p, dk_pke, c)
+
+    // (K', r') = G(m' || h)
+    let g_input: [u8; 64] = [0u8; 64]
+    copy_bytes(mut g_input[0..32], m)
+    copy_bytes(mut g_input[32..64], h)
+    let key_and_r = std.crypto.sha3_512(g_input)
+
+    // The stand-in secret: J(z || c).
+    let shared_secret: [u8; 32] = [0u8; 32]
+    let j = std.crypto.Shake256.new()
+    j.update(z)
+    j.update(c)
+    j.squeeze(mut shared_secret)
+    j.wipe()
+
+    let again: [u8; 1568] = [0u8; 1568] // room for the longest ciphertext, ML-KEM-1024's
+    kpke_encrypt(p, ek, m, key_and_r[32..64], mut again[0..c.len()])
+    let difference: u64 = 0
+    for i in 0..c.len() { difference |= (c[i] ^ again[i]).to_u64() }
+    let matches = std.crypto.ct_is_zero_u64(difference)
+    std.crypto.ct_copy_if(matches.to_u8(), mut shared_secret, key_and_r[0..32])
+
+    std.mem.volatile_zero_slice(mut m)
+    std.mem.volatile_zero_slice(mut g_input)
+    std.mem.volatile_zero_slice(mut key_and_r)
+    std.mem.volatile_zero_slice(mut again)
+    shared_secret
+}
+
+/// Fills `out` from the system's random source.
+priv fn random_fill(mut out: [u8]) needs { std.sys.Random } fails { std.os.Errno } {
+    let random = std.sys.Random.bytes(out.len())?
+    defer std.crypto.Wipe.wipe_in_place(mut random)
+    if random.len() != out.len() { fail std.os.Errno { code: std.os.EIO } }
+    copy_bytes(mut out, random)
+}

@@ -1,0 +1,61 @@
+/// Turning polynomials into bytes and back (FIPS 203 §4.2.1).
+namespace mlkem
+
+/// Algorithm 5: writes the low `d` bits of each coefficient, one after another,
+/// lowest bit first. `out` must be `32 * d` bytes.
+priv fn byte_encode(d: u64, f: [u16; 256], mut out: [u8]) requires out.len == 32 * d {
+    let pending: u64 = 0 // bits not yet written, lowest first
+    let pending_bits: u64 = 0
+    let at: u64 = 0
+    for i in 0..N {
+        pending |= f[i].to_u64() << pending_bits
+        pending_bits += d
+        while pending_bits >= 8 {
+            out[at] = (pending & 0xff).to_u8()
+            at += 1
+            pending >>= 8
+            pending_bits -= 8
+        }
+    }
+}
+
+/// Algorithm 6: reads 256 coefficients of `d` bits each from `32 * d` bytes.
+///
+/// Twelve-bit values can exceed q, and the standard reduces them; narrower
+/// values are already below q, so the reduction leaves them alone.
+priv fn byte_decode(d: u64, data: [u8]) -> [u16; 256] requires data.len == 32 * d {
+    let f = POLY_ZERO
+    let pending: u64 = 0
+    let pending_bits: u64 = 0
+    let at: u64 = 0
+    for i in 0..N {
+        while pending_bits < d {
+            pending |= data[at].to_u64() << pending_bits
+            at += 1
+            pending_bits += 8
+        }
+        f[i] = fq_reduce(pending & ((1 << d) - 1))
+        pending >>= d
+        pending_bits -= d
+    }
+    f
+}
+
+/// Compress_d on every coefficient: keeps roughly the top `d` bits of each.
+priv fn poly_compress(d: u64, f: [u16; 256]) -> [u16; 256] {
+    let c = POLY_ZERO
+    for i in 0..N { c[i] = compress(d, f[i]) }
+    c
+}
+
+/// Decompress_d on every coefficient: the closest undo of [[poly_compress]].
+priv fn poly_decompress(d: u64, c: [u16; 256]) -> [u16; 256] {
+    let f = POLY_ZERO
+    for i in 0..N { f[i] = decompress(d, c[i]) }
+    f
+}
+
+/// Copies `src` over `dst`; the two must be the same length.
+priv fn copy_bytes(mut dst: [u8], src: [u8]) requires dst.len == src.len {
+    for i in 0..dst.len() { dst[i] = src[i] }
+}

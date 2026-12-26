@@ -1,0 +1,264 @@
+/// What each kind of Wycheproof vector asks, and whether the packages answer
+/// it correctly.
+namespace wycheproof
+
+/// The kinds of check. The first four each have a file per parameter set; the
+/// last three all read the X25519 file.
+@derive(Copy, Eq)
+enum Kind {
+    /// A seed and the key pair it must give.
+    KeyGen
+    /// An encapsulation key and randomness, and the ciphertext and secret
+    /// they must give, or a key that must be refused.
+    Encaps
+    /// A seed and a ciphertext, and the secret they must give.
+    Decaps
+    /// The same starting from a stored decapsulation key, which may be damaged.
+    DecapsFromKey
+    /// X25519 itself, as the standard library computes it.
+    X25519
+    /// X-Wing encapsulating to a key whose X25519 half is the vector's point.
+    XWingKey
+    /// X-Wing decapsulating a ciphertext whose X25519 half is the vector's point.
+    XWingCiphertext
+}
+
+/// The end of the file name for the ML-KEM kinds; a description for the rest.
+fn Kind.file_suffix(kind: Kind) -> str {
+    match kind {
+        .KeyGen => "keygen_seed_test",
+        .Encaps => "encaps_test",
+        .Decaps => "test",
+        .DecapsFromKey => "semi_expanded_decaps_test",
+        .X25519 => "against X25519",
+        .XWingKey => "as the X25519 half of an X-Wing key",
+        .XWingCiphertext => "as the X25519 half of an X-Wing ciphertext",
+    }
+}
+
+/// How many vectors passed, and the `tcId` of each that failed.
+struct Tally {
+    passed: u64
+    failed: Vec<u64>
+}
+
+/// The JSON does not have the shape of the Wycheproof file expected.
+enum Unreadable {
+    Shape { what: str }
+}
+
+/// An X-Wing key pair for the X25519 vectors to be spliced into.
+struct XWingFixture {
+    decaps_key: [u8; 32]
+    encaps_key: [u8; 1216]
+}
+
+/// Mixed into every X-Wing shared secret.
+const XWING_LABEL: [u8; 6] = [0x5cu8, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c]
+
+/// Runs every vector of a parsed Wycheproof file.
+fn run_vectors(doc: std.json.Value, kind: Kind, set: mlkem.ParamSet) -> Tally fails { Unreadable } {
+    let fixture = XWingFixture { decaps_key: [0x42u8; 32], encaps_key: xwing.encaps_key([0x42u8; 32]) }
+    let tally = Tally { passed: 0, failed: Vec.new() }
+    let groups = field(doc, "testGroups")?
+    for g in 0..groups.len() {
+        let tests = field(item(groups, g)?, "tests")?
+        for i in 0..tests.len() {
+            let vector = item(tests, i)?
+            let id = field(vector, "tcId")?.as_u64() ?? fail Unreadable.Shape { what: "a tcId is not a number" }
+            let passed = match kind {
+                .KeyGen => keygen_passes(vector, set)?,
+                .Encaps => encaps_passes(vector, set)?,
+                .Decaps => decaps_passes(vector, set)?,
+                .DecapsFromKey => decaps_from_key_passes(vector, set)?,
+                .X25519 => x25519_passes(vector)?,
+                .XWingKey => xwing_key_passes(vector, fixture)?,
+                .XWingCiphertext => xwing_ciphertext_passes(vector, fixture)?,
+            }
+            if passed { tally.passed = tally.passed + 1 } else { tally.failed.push(id) }
+        }
+    }
+    tally
+}
+
+// ---- ML-KEM ----
+
+/// The seed must give exactly the key pair in the vector.
+fn keygen_passes(vector: std.json.Value, set: mlkem.ParamSet) -> bool fails { Unreadable } {
+    let seed = array64(hex(vector, "seed")?) ?? fail Unreadable.Shape { what: "a key generation seed is not 64 bytes" }
+    let keys = mlkem.keygen_from_seed(set, seed)
+    same(keys.encaps_key, hex(vector, "ek")?) && same(keys.decaps_key, hex(vector, "dk")?)
+}
+
+/// A valid vector must give its ciphertext and secret; an invalid one must be
+/// refused.
+fn encaps_passes(vector: std.json.Value, set: mlkem.ParamSet) -> bool fails { Unreadable } {
+    let valid = is_valid(vector)?
+    let m = array32(hex(vector, "m")?) ?? return !valid
+    match try_encapsulate(set, hex(vector, "ek")?, m) {
+        .None => !valid,
+        .Some(sent) => valid && same(sent.ciphertext, hex(vector, "c")?) && same(sent.shared_secret, hex(vector, "K")?),
+    }
+}
+
+/// The seed must give the vector's encapsulation key, and a valid vector must
+/// give its secret; an invalid one must be refused. Most valid vectors here
+/// are ciphertexts nobody made honestly, where the secret is the one ML-KEM
+/// derives for a rejected ciphertext.
+fn decaps_passes(vector: std.json.Value, set: mlkem.ParamSet) -> bool fails { Unreadable } {
+    let valid = is_valid(vector)?
+    let seed = array64(hex(vector, "seed")?) ?? return !valid
+    let keys = mlkem.keygen_from_seed(set, seed)
+    if has(vector, "ek") && !same(keys.encaps_key, hex(vector, "ek")?) { return false }
+    match try_decapsulate(set, keys.decaps_key, hex(vector, "c")?) {
+        .None => !valid,
+        .Some(secret) => valid && same(secret, hex(vector, "K")?),
+    }
+}
+
+/// As [[decaps_passes]], with the decapsulation key taken from the vector. The
+/// invalid ones are keys damaged in storage and inputs of the wrong length.
+fn decaps_from_key_passes(vector: std.json.Value, set: mlkem.ParamSet) -> bool fails { Unreadable } {
+    let valid = is_valid(vector)?
+    match try_decapsulate(set, hex(vector, "dk")?, hex(vector, "c")?) {
+        .None => !valid,
+        .Some(secret) => valid && same(secret, hex(vector, "K")?),
+    }
+}
+
+fn try_encapsulate(set: mlkem.ParamSet, encaps_key: [u8], m: [u8; 32]) -> Option<mlkem.Encapsulation> {
+    try { .Some(mlkem.encapsulate_deterministic(set, encaps_key, m)?) } catch {
+        mlkem.Error.BadEncapsKey | mlkem.Error.BadDecapsKey | mlkem.Error.BadCiphertext => .None
+    }
+}
+
+fn try_decapsulate(set: mlkem.ParamSet, decaps_key: [u8], ciphertext: [u8]) -> Option<[u8; 32]> {
+    try { .Some(mlkem.decapsulate(set, decaps_key, ciphertext)?) } catch {
+        mlkem.Error.BadEncapsKey | mlkem.Error.BadDecapsKey | mlkem.Error.BadCiphertext => .None
+    }
+}
+
+// ---- X25519 and X-Wing ----
+
+/// One X25519 vector: a secret, the other side's point, and the result.
+struct X25519Vector {
+    secret: [u8; 32]
+    point: [u8; 32]
+    shared: [u8; 32]
+}
+
+fn x25519_vector(vector: std.json.Value) -> X25519Vector fails { Unreadable } {
+    let short = Unreadable.Shape { what: "an X25519 value is not 32 bytes" }
+    X25519Vector {
+        secret: array32(hex(vector, "private")?) ?? fail short,
+        point: array32(hex(vector, "public")?) ?? fail short,
+        shared: array32(hex(vector, "shared")?) ?? fail short,
+    }
+}
+
+/// Whether the vector's point is of low order: the result is then all zeros
+/// whatever the secret.
+fn X25519Vector.is_low_order(v: X25519Vector) -> bool { v.shared == [0u8; 32] }
+
+/// The plain function must give the vector's result for every vector, and the
+/// checked one must give the same or, for a low-order point, refuse.
+fn x25519_passes(vector: std.json.Value) -> bool fails { Unreadable } {
+    let v = x25519_vector(vector)?
+    if std.crypto.x25519(v.secret, v.point) != v.shared { return false }
+    try { std.crypto.x25519_shared(v.secret, v.point)? == v.shared && !v.is_low_order() } catch {
+        std.crypto.X25519Error.LowOrderPoint => v.is_low_order()
+    }
+}
+
+/// X-Wing encapsulates to a key whose X25519 half is the vector's point, with
+/// the vector's secret as its one-time X25519 secret.
+///
+/// A low-order point must be refused. Otherwise the shared secret must be the
+/// hash of the ML-KEM secret, the vector's X25519 result and the two public
+/// X25519 values, worked out here without X-Wing.
+fn xwing_key_passes(vector: std.json.Value, fixture: XWingFixture) -> bool fails { Unreadable } {
+    let v = x25519_vector(vector)?
+    let key = fixture.encaps_key
+    let eseed: [u8; 64] = [0x24u8; 64]
+    for i in 0..32 {
+        key[1184 + i] = v.point[i]
+        eseed[32 + i] = v.secret[i]
+    }
+    let sent = try { xwing.encapsulate_deterministic(key, eseed)? } catch {
+        xwing.Error.BadEncapsKey => return v.is_low_order(),
+        xwing.Error.BadCiphertext => return false,
+    }
+    if v.is_low_order() { return false }
+
+    let mlkem_half = try_encapsulate(.Mlkem768, key[0..1184], [0x24u8; 32]) ?? return false
+    let one_time_public = std.crypto.x25519_public(v.secret)
+    let hash = std.crypto.Sha3_256.new()
+    hash.update(mlkem_half.shared_secret)
+    hash.update(v.shared)
+    hash.update(one_time_public)
+    hash.update(v.point)
+    hash.update(XWING_LABEL)
+    sent.shared_secret == hash.finish()
+        && same(sent.ciphertext[0..1088], mlkem_half.ciphertext)
+        && same(sent.ciphertext[1088..1120], one_time_public)
+}
+
+/// X-Wing decapsulates a ciphertext whose X25519 half is the vector's point.
+/// It must refuse exactly the low-order points.
+fn xwing_ciphertext_passes(vector: std.json.Value, fixture: XWingFixture) -> bool fails { Unreadable } {
+    let v = x25519_vector(vector)?
+    let ciphertext: [u8; 1120] = [0u8; 1120]
+    for i in 0..32 { ciphertext[1088 + i] = v.point[i] }
+    try {
+        let _ = xwing.decapsulate(fixture.decaps_key, ciphertext)?
+        !v.is_low_order()
+    } catch {
+        xwing.Error.BadCiphertext => v.is_low_order(),
+        xwing.Error.BadEncapsKey => false,
+    }
+}
+
+// ---- reading a vector ----
+
+/// The value under `key`.
+fn field(object: std.json.Value, key: str) -> std.json.Value fails { Unreadable } {
+    try { object.get(key)? } catch { std.NotFound => fail Unreadable.Shape { what: "no \"$key\"" } }
+}
+
+/// The `i`th value of a list.
+fn item(list: std.json.Value, i: u64) -> std.json.Value fails { Unreadable } {
+    try { list.at(i)? } catch { std.NotFound => fail Unreadable.Shape { what: "a list is shorter than its length" } }
+}
+
+fn has(object: std.json.Value, key: str) -> bool { object.get_view(key).is_some() }
+
+/// The bytes a hex string under `key` stands for.
+fn hex(object: std.json.Value, key: str) -> Vec<u8> fails { Unreadable } {
+    let text = field(object, key)?.as_str() ?? fail Unreadable.Shape { what: "\"$key\" is not a string" }
+    try { std.text.from_hex(text)? } catch { std.Malformed { .. } => fail Unreadable.Shape { what: "\"$key\" is not hex" } }
+}
+
+/// Whether the vector must succeed (`valid`) or be refused (`invalid`).
+fn is_valid(vector: std.json.Value) -> bool fails { Unreadable } {
+    match field(vector, "result")?.as_str() ?? "" {
+        "valid" => true,
+        "invalid" => false,
+        _ => fail Unreadable.Shape { what: "a result is neither valid nor invalid" },
+    }
+}
+
+fn same(a: [u8], b: [u8]) -> bool { a.len() == b.len() && std.crypto.ct_eq(a, b) }
+
+fn array32(bytes: [u8]) -> Option<[u8; 32]> {
+    if bytes.len() != 32 { return .None }
+    let fixed: [u8; 32] = [0u8; 32]
+    for i in 0..32 { fixed[i] = bytes[i] }
+    .Some(fixed)
+}
+
+fn array64(bytes: [u8]) -> Option<[u8; 64]> {
+    if bytes.len() != 64 { return .None }
+    let fixed: [u8; 64] = [0u8; 64]
+    for i in 0..64 { fixed[i] = bytes[i] }
+    .Some(fixed)
+}

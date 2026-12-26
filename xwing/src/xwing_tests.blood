@@ -1,0 +1,338 @@
+/// Tests for X-Wing.
+///
+/// The expected values come from `tools/xwing_vectors.py`. Its reference is a
+/// Python transcription of the draft that reproduces the draft's first test
+/// vector and both X-Wing vectors shipped with Go's crypto/hpke; those three
+/// are the first three tests here.
+///
+/// Keys and ciphertexts are over a kilobyte, so the tests compare their
+/// SHA3-256 hashes instead of spelling them out.
+namespace xwing
+
+priv fn bytes32_of(hex: str) -> [u8; 32] {
+    let fixed: [u8; 32] = [0u8; 32]
+    copy_bytes(mut fixed, std.text.from_hex(hex) ?? [])
+    fixed
+}
+
+priv fn bytes64_of(hex: str) -> [u8; 64] {
+    let fixed: [u8; 64] = [0u8; 64]
+    copy_bytes(mut fixed, std.text.from_hex(hex) ?? [])
+    fixed
+}
+
+priv fn sha3_hex(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha3_256(data)) }
+
+/// A decapsulation key that differs for every `stream`.
+priv fn test_key(stream: u64) -> [u8; 32] {
+    let fixed: [u8; 32] = [0u8; 32]
+    copy_bytes(mut fixed, std.rand.stream_bytes(stream, 32))
+    fixed
+}
+
+/// The answers `tools/xwing_vectors.py` prints for one key and one `eseed`.
+priv struct KnownAnswer {
+    decaps_key: str
+    eseed: str
+    encaps_key_hash: str
+    ciphertext_hash: str
+    shared_secret: str
+    /// What decapsulation returns once bit 0 of the first byte is flipped.
+    after_flip_in_mlkem: str
+    /// What decapsulation returns once bit 0 of the last byte is flipped.
+    after_flip_in_x25519: str
+}
+
+priv fn check_known_answer(want: KnownAnswer) fails { Error } {
+    let decaps_key = bytes32_of(want.decaps_key)
+    let public = encaps_key(decaps_key)
+    assert sha3_hex(public) == want.encaps_key_hash
+
+    let sent = encapsulate_deterministic(public, bytes64_of(want.eseed))?
+    assert sha3_hex(sent.ciphertext) == want.ciphertext_hash
+    assert std.enc.hex_str(sent.shared_secret) == want.shared_secret
+    assert std.enc.hex_str(decapsulate(decaps_key, sent.ciphertext)?) == want.shared_secret
+
+    let in_mlkem = sent.ciphertext
+    in_mlkem[0] = in_mlkem[0] ^ 1
+    assert std.enc.hex_str(decapsulate(decaps_key, in_mlkem)?) == want.after_flip_in_mlkem
+
+    let in_x25519 = sent.ciphertext
+    in_x25519[CIPHERTEXT_LEN - 1] = in_x25519[CIPHERTEXT_LEN - 1] ^ 1
+    assert std.enc.hex_str(decapsulate(decaps_key, in_x25519)?) == want.after_flip_in_x25519
+}
+
+/// Rounds of key derivation, encapsulation, decapsulation and decapsulation of
+/// a random ciphertext, every input drawn from one SHAKE128 stream and all
+/// outputs hashed together. `tools/xwing_vectors.py` runs the same procedure.
+priv fn accumulated(rounds: u64) -> str fails { Error } {
+    let source = std.crypto.Shake128.new()
+    let outputs = std.crypto.Shake128.new()
+    let decaps_key: [u8; 32] = [0u8; 32]
+    let eseed: [u8; 64] = [0u8; 64]
+    let random_ciphertext: [u8; 1120] = [0u8; 1120]
+
+    for _ in 0..rounds {
+        source.squeeze(mut decaps_key)
+        source.squeeze(mut eseed)
+        source.squeeze(mut random_ciphertext)
+
+        let public = encaps_key(decaps_key)
+        let sent = encapsulate_deterministic(public, eseed)?
+        assert decapsulate(decaps_key, sent.ciphertext)? == sent.shared_secret
+        outputs.update(public)
+        outputs.update(sent.ciphertext)
+        outputs.update(sent.shared_secret)
+        outputs.update(decapsulate(decaps_key, random_ciphertext)?)
+    }
+
+    let digest: [u8; 32] = [0u8; 32]
+    outputs.squeeze(mut digest)
+    std.enc.hex_str(digest)
+}
+
+/// Whether `encapsulate_deterministic` refuses `public` as a bad key.
+priv fn refuses(public: [u8; 1216]) -> bool {
+    try {
+        let _ = encapsulate_deterministic(public, [7u8; 64])?
+        false
+    } catch { e => e == .BadEncapsKey }
+}
+
+/// Whether `decapsulate` refuses `ciphertext` as a bad ciphertext.
+priv fn refuses_ciphertext(decaps_key: [u8; 32], ciphertext: [u8; 1120]) -> bool {
+    try {
+        let _ = decapsulate(decaps_key, ciphertext)?
+        false
+    } catch { e => e == .BadCiphertext }
+}
+
+/// The X25519 points of low order: 0, 1, the two of order 8, and p - 1, p and
+/// p + 1, which are -1, 0 and 1 written another way.
+priv const LOW_ORDER_POINTS: [str; 7] = [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+]
+
+test "matches the first test vector of the X-Wing draft" {
+    check_known_answer(KnownAnswer {
+        decaps_key: "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26",
+        eseed: "3cb1eea988004b93103cfb0aeefd2a686e01fa4a58e8a3639ca8a1e3f9ae57e235b8cc873c23dc62b8d260169afa2f75ab916a58d974918835d25e6a435085b2",
+        encaps_key_hash: "5121745904643ad9dfacca7869292c19a8a69533b53e60666b7db910b4ad6367",
+        ciphertext_hash: "c0abd149f83f45324ac3a7ddc7606c71f257e5ea86113522834a0ee1bcb34e3e",
+        shared_secret: "d2df0522128f09dd8e2c92b1e905c793d8f57a54c3da25861f10bf4ca613e384",
+        after_flip_in_mlkem: "0a403cbc6fe416a9d0582a3328819905fb512902a6a52ce32819cf80aaf2a9e8",
+        after_flip_in_x25519: "49ab24d1bbc55c89bb56eda636dae3e754a2d130c536c6aaefedfc4ffcb723e0",
+    })?
+}
+
+test "matches the first X-Wing vector in Go's crypto/hpke" {
+    check_known_answer(KnownAnswer {
+        decaps_key: "b3f98b03126a431ccecc62ae0f68e102c2d8e1cc7b21ba85d821d8e31761e0f8",
+        eseed: "a3a869097e0241158eca5dc6c9e695f9e0d2ee5db51c09c435aab69d56509a43d94ff76d7d47cf79ecf75394261236cec024bd849cc782e14f7f0738af83daed",
+        encaps_key_hash: "9341ea5055dd2d881a61b7057f9ea202115cf01665472c4b122337cb2b707990",
+        ciphertext_hash: "98372be612bddfe5ae19a4ded0d53bdb7d1040f626f4fb3d971d775d2e702bf7",
+        shared_secret: "b90cf181d95351d1091569487caaf6c3434eeb181a2c4c04631980ce139afa67",
+        after_flip_in_mlkem: "2714bdf6a35fd6736a3c4f968b6110a451da11729eda7b48f53f38e9f93af324",
+        after_flip_in_x25519: "2ed35766edca1be1d28f7b62a80834378b47376038daa539620074a7402767d3",
+    })?
+}
+
+test "matches the second X-Wing vector in Go's crypto/hpke" {
+    check_known_answer(KnownAnswer {
+        decaps_key: "977e67dd1cb3cbe7d2ba07816bd3d3d00f9b57a1c69426a628f4a1ca5ecb49fc",
+        eseed: "2c8f82e0c5ce6aa2ae57c5b99b57076c32ef7b3e18a24b82836bc98d9745c9d5113b4ca12df3c92f78b06c473dedd42822408ebcc3cf82838eb793c6272659ce",
+        encaps_key_hash: "e7e851fc7e31a6fc39ab94b041ee71242d6a47ddbcefef2d537ce921d6b09477",
+        ciphertext_hash: "3a58575185a1be51c51d68e71e2da6dcbb0579b600bfb0d14473b0f33153cf54",
+        shared_secret: "123e5d533b9b848e8a99543aa042a9a28cbae017a3d7730c5b6adcb23dfbc27f",
+        after_flip_in_mlkem: "df73b9a47c0bde893c32c729ba4ea90836bab30d58d30d1b7d4d6bbc0060e50e",
+        after_flip_in_x25519: "ede9dd5a1db95c6c0ea61626792014fb65fd38c13a9948d0bfd48bd3780643b0",
+    })?
+}
+
+test "100 accumulated rounds match the reference" {
+    assert accumulated(100)? == "b037b78614e95b89f6f2f494fe716c838b216615afb5b83ee924285e0b8b70e0"
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "1,000 accumulated rounds match the reference" {
+    assert accumulated(1000)? == "4d2fe7860bd8cdebda36c5d72d1c2934e92dbfdbf3d2b4cf0f4372e09766acc8"
+}
+
+test "sizes are the ones in the draft" {
+    assert DECAPS_KEY_LEN == 32
+    assert ENCAPS_KEY_LEN == 1216
+    assert CIPHERTEXT_LEN == 1120
+    assert SHARED_SECRET_LEN == 32
+    assert ENCAPS_KEY_LEN == mlkem.ParamSet.Mlkem768.encaps_key_len() + 32
+    assert CIPHERTEXT_LEN == mlkem.ParamSet.Mlkem768.ciphertext_len() + 32
+    assert std.text.from_utf8_slice(LABEL)? == "\\.//^\\"
+}
+
+test "both sides get the same secret from fresh random keys" {
+    provide { std.sys.Random.Live } {
+        let decaps_key = generate_decaps_key()?
+        let public = encaps_key(decaps_key)
+        let sent = encapsulate(public)?
+        assert decapsulate(decaps_key, sent.ciphertext)? == sent.shared_secret
+
+        // Fresh randomness every time: new key, new ciphertext, new secret.
+        let sent_again = encapsulate(public)?
+        assert generate_decaps_key()? != decaps_key
+        assert sent_again.ciphertext != sent.ciphertext
+        assert sent_again.shared_secret != sent.shared_secret
+    }
+}
+
+test "the encapsulation key is an ML-KEM-768 key followed by an X25519 key" (seed: u64) {
+    let decaps_key = test_key(seed)
+    let public = encaps_key(decaps_key)
+    assert public == encaps_key(decaps_key)
+    assert public != encaps_key(test_key(seed + 100))
+
+    // The two halves come from SHAKE256 of the key: 64 bytes seed ML-KEM-768
+    // and the next 32 are the X25519 secret.
+    let stretched: [u8; 96] = [0u8; 96]
+    std.crypto.shake256_into(decaps_key, mut stretched)
+    let mlkem_keys = mlkem.keygen_from_seed(.Mlkem768, bytes64_of(std.enc.hex_str(stretched[0..64])))
+    assert public[0..1184] == mlkem_keys.encaps_key
+    assert public[1184..1216] == std.crypto.x25519_public(array32(stretched[64..96]))
+    mlkem.check_encaps_key(.Mlkem768, public[0..1184])?
+}
+
+test "the ciphertext is an ML-KEM-768 ciphertext followed by an X25519 key" (seed: u64) {
+    let public = encaps_key(test_key(seed))
+    let eseed = bytes64_of(std.enc.hex_str(std.rand.stream_bytes(seed + 200, 64)))
+    let sent = encapsulate_deterministic(public, eseed)?
+    let mlkem_sent = mlkem.encapsulate_deterministic(.Mlkem768, public[0..1184], array32(eseed[0..32]))?
+    assert sent.ciphertext[0..1088] == mlkem_sent.ciphertext
+    assert sent.ciphertext[1088..1120] == std.crypto.x25519_public(array32(eseed[32..64]))
+    // The combined secret is neither component's secret.
+    assert sent.shared_secret != mlkem_sent.shared_secret
+}
+
+test "damage to either half of the ciphertext changes the secret" (seed: u64) {
+    let decaps_key = test_key(seed)
+    let sent = encapsulate_deterministic(encaps_key(decaps_key), [9u8; 64])?
+    // One position in the ML-KEM part, the boundary on both sides, and the end.
+    let positions: [u64; 4] = [seed * 131 % 1088, 1087, 1088, 1119]
+    for at in positions {
+        let damaged = sent.ciphertext
+        damaged[at] = damaged[at] ^ (1u8 << (seed % 7).to_u8())
+        let got = decapsulate(decaps_key, damaged)?
+        assert got != sent.shared_secret
+        // The result is fixed by the key and the ciphertext.
+        assert got == decapsulate(decaps_key, damaged)?
+    }
+}
+
+test "a ciphertext for someone else's key gives a different secret" {
+    let mine = test_key(1)
+    let theirs = test_key(2)
+    let sent = encapsulate_deterministic(encaps_key(theirs), [5u8; 64])?
+    assert decapsulate(mine, sent.ciphertext)? != sent.shared_secret
+    assert decapsulate(theirs, sent.ciphertext)? == sent.shared_secret
+}
+
+test "each half of the randomness matters" {
+    let public = encaps_key(test_key(3))
+    let eseed: [u8; 64] = [1u8; 64]
+    let base = encapsulate_deterministic(public, eseed)?
+
+    let other_mlkem = eseed
+    other_mlkem[0] = 2
+    let a = encapsulate_deterministic(public, other_mlkem)?
+    assert a.shared_secret != base.shared_secret
+    assert a.ciphertext[0..1088] != base.ciphertext[0..1088]
+    assert a.ciphertext[1088..1120] == base.ciphertext[1088..1120]
+
+    let other_x25519 = eseed
+    other_x25519[63] = 2
+    let b = encapsulate_deterministic(public, other_x25519)?
+    assert b.shared_secret != base.shared_secret
+    assert b.ciphertext[0..1088] == base.ciphertext[0..1088]
+    assert b.ciphertext[1088..1120] != base.ciphertext[1088..1120]
+}
+
+test "an encapsulation key with a malformed ML-KEM part is refused" {
+    let public = encaps_key(test_key(4))
+    assert !refuses(public)
+
+    // The first 12-bit number set to q, then to 4095.
+    let is_q = public
+    is_q[0] = 0x01
+    is_q[1] = (is_q[1] & 0xf0) | 0x0d
+    assert refuses(is_q)
+
+    let is_4095 = public
+    is_4095[0] = 0xff
+    is_4095[1] = is_4095[1] | 0x0f
+    assert refuses(is_4095)
+
+    // The last number of the ML-KEM polynomials, just before its seed.
+    let last = public
+    last[1151] = 0xff
+    last[1150] = last[1150] | 0xf0
+    assert refuses(last)
+}
+
+test "a low-order X25519 point is refused in a key and in a ciphertext" {
+    let decaps_key = test_key(5)
+    let public = encaps_key(decaps_key)
+    let sent = encapsulate_deterministic(public, [6u8; 64])?
+    for hex in LOW_ORDER_POINTS {
+        let point = bytes32_of(hex)
+
+        let bad_key = public
+        for i in 0..32 { bad_key[1184 + i] = point[i] }
+        assert refuses(bad_key)
+
+        let bad_ciphertext = sent.ciphertext
+        for i in 0..32 { bad_ciphertext[1088 + i] = point[i] }
+        assert refuses_ciphertext(decaps_key, bad_ciphertext)
+
+        // The top bit of the last byte is ignored, so setting it changes nothing.
+        bad_key[1215] = bad_key[1215] | 0x80
+        bad_ciphertext[1119] = bad_ciphertext[1119] | 0x80
+        assert refuses(bad_key)
+        assert refuses_ciphertext(decaps_key, bad_ciphertext)
+    }
+}
+
+test "an unusual X25519 point that is not low-order is accepted" {
+    let decaps_key = test_key(5)
+    let public = encaps_key(decaps_key)
+    let sent = encapsulate_deterministic(public, [6u8; 64])?
+    // u = 2 is on the twist; all ones is a non-canonical way to write 18.
+    for fill in [0x02u8, 0xff] {
+        let odd_key = public
+        let odd_ciphertext = sent.ciphertext
+        for i in 0..32 {
+            odd_key[1184 + i] = if fill == 0x02 && i > 0 { 0 } else { fill }
+            odd_ciphertext[1088 + i] = odd_key[1184 + i]
+        }
+        assert !refuses(odd_key)
+        assert !refuses_ciphertext(decaps_key, odd_ciphertext)
+        assert decapsulate(decaps_key, odd_ciphertext)? != sent.shared_secret
+    }
+}
+
+test "inputs are left untouched" {
+    let decaps_key = test_key(6)
+    let public = encaps_key(decaps_key)
+    let public_before = sha3_hex(public)
+    let eseed: [u8; 64] = [3u8; 64]
+    let sent = encapsulate_deterministic(public, eseed)?
+    let ciphertext_before = sha3_hex(sent.ciphertext)
+    let _ = decapsulate(decaps_key, sent.ciphertext)?
+    assert decaps_key == test_key(6)
+    assert eseed == [3u8; 64]
+    assert sha3_hex(public) == public_before
+    assert sha3_hex(sent.ciphertext) == ciphertext_before
+}

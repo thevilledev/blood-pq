@@ -1,0 +1,45 @@
+/// Tests for the example's key agreement.
+namespace hybrid_session
+
+/// The decapsulation key made of 32 copies of `fill`.
+fn fixed_key(fill: u8) -> [u8; 32] { [fill; 32] }
+
+test "both sides derive the same pair of keys" {
+    let server_secret = fixed_key(1)
+    provide { std.sys.Random.Live } {
+        let client = client_start(xwing.encaps_key(server_secret))?
+        let server = server_accept(server_secret, client.ciphertext)?
+        assert client.keys.client_to_server == server.client_to_server
+        assert client.keys.server_to_client == server.server_to_client
+        assert server.client_to_server != server.server_to_client
+    }
+}
+
+test "every session gets new keys" {
+    let server_key = xwing.encaps_key(fixed_key(1))
+    provide { std.sys.Random.Live } {
+        let first = client_start(server_key)?
+        let second = client_start(server_key)?
+        assert first.ciphertext != second.ciphertext
+        assert first.keys.client_to_server != second.keys.client_to_server
+    }
+}
+
+test "a message opens only under the key for its direction" {
+    let server_secret = fixed_key(1)
+    provide { std.sys.Random.Live } {
+        let client = client_start(xwing.encaps_key(server_secret))?
+        let server = server_accept(server_secret, client.ciphertext)?
+        let request = seal(client.keys.client_to_server, "hello")?
+        assert open(server.client_to_server, request)? == "hello"
+        assert is_rejected(server.server_to_client, request)?
+    }
+}
+
+test "another server's key gives unrelated session keys" {
+    provide { std.sys.Random.Live } {
+        let client = client_start(xwing.encaps_key(fixed_key(1)))?
+        let wrong_server = server_accept(fixed_key(2), client.ciphertext)?
+        assert wrong_server.client_to_server != client.keys.client_to_server
+    }
+}

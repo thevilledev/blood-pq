@@ -1,0 +1,161 @@
+/// End-to-end example: Alice sends Bob a private note knowing only his ML-KEM
+/// encapsulation key.
+///
+///     blood run sealed_note.main
+///
+/// The steps are the ones a real protocol takes:
+///
+/// 1. Bob makes a key pair once and publishes the encapsulation key.
+/// 2. Alice encapsulates to that key. She gets a 32-byte secret, and a
+///    ciphertext that lets Bob, and only Bob, recover the same secret.
+/// 3. Alice derives a cipher key from the secret and encrypts her note with
+///    ChaCha20-Poly1305. She sends the ciphertext and the encrypted note.
+/// 4. Bob decapsulates, derives the same cipher key, and reads the note.
+///
+/// What this leaves out on purpose: nothing here proves the encapsulation key
+/// is really Bob's, so a real protocol signs or pins it. And current practice
+/// is to pair ML-KEM with an elliptic-curve exchange, so that both would have
+/// to be broken; this example uses ML-KEM alone to stay small.
+namespace sealed_note
+
+/// Says what the cipher key is for. Changing it gives unrelated keys.
+const PROTOCOL_LABEL: str = "blood-pq sealed-note example v1"
+
+/// The size this example uses. Change it to `.Mlkem512` or `.Mlkem1024` and
+/// everything else stays the same.
+const SET: mlkem.ParamSet = mlkem.ParamSet.Mlkem768
+
+/// What travels from Alice to Bob.
+struct SealedNote {
+    /// Carries the shared secret to the holder of the decapsulation key.
+    kem_ciphertext: Vec<u8>
+    /// The note, encrypted and authenticated under a key made from that secret.
+    encrypted: std.bytes.Bytes
+}
+
+/// The 32-byte cipher key that belongs to one shared secret.
+fn note_key(shared_secret: [u8; 32]) -> [u8; 32] fails { std.crypto.HkdfError } {
+    let prk = std.crypto.hkdf_sha256_extract([], shared_secret)
+    let key: [u8; 32] = [0u8; 32]
+    std.crypto.hkdf_sha256_expand_into(prk, PROTOCOL_LABEL, mut key)?
+    std.mem.volatile_zero(mut prk)
+    key
+}
+
+/// Encrypts `note` so that only the owner of `recipient_key` can read it.
+fn seal(recipient_key: [u8], note: str) -> SealedNote needs { std.sys.Random }
+    fails { mlkem.Error, std.crypto.HkdfError, std.crypto.AeadSealError, std.os.Errno } {
+    let sent = mlkem.encapsulate(SET, recipient_key)?
+    let key = note_key(sent.shared_secret)?
+    // Every note gets a fresh shared secret, so each key encrypts exactly one
+    // message and a fixed nonce is safe. Reusing a key would need a counter.
+    let nonce: [u8; 12] = [0u8; 12]
+    let encrypted = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key, nonce, PROTOCOL_LABEL, note, mut encrypted)?
+    std.mem.volatile_zero(mut key)
+    std.mem.volatile_zero(mut sent.shared_secret)
+    SealedNote { kem_ciphertext: sent.ciphertext, encrypted }
+}
+
+/// Decrypts a note sealed to the encapsulation key that matches `decaps_key`.
+///
+/// A note that was damaged, forged, or meant for someone else fails with
+/// `.BadTag`: ML-KEM itself reports nothing, it just yields a key that opens
+/// nothing.
+fn open(decaps_key: [u8], sealed: SealedNote) -> str
+    fails { mlkem.Error, std.crypto.HkdfError, std.crypto.AeadOpenError, std.Malformed } {
+    let shared_secret = mlkem.decapsulate(SET, decaps_key, sealed.kem_ciphertext)?
+    defer std.mem.volatile_zero(mut shared_secret)
+    let key = note_key(shared_secret)?
+    defer std.mem.volatile_zero(mut key)
+    let nonce: [u8; 12] = [0u8; 12]
+    let note = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(key, nonce, PROTOCOL_LABEL, sealed.encrypted, mut note)?
+    note.to_str()?
+}
+
+/// Whether `open` refuses `sealed` because it does not authenticate.
+fn is_rejected(decaps_key: [u8], sealed: SealedNote) -> bool
+    fails { mlkem.Error, std.crypto.HkdfError, std.crypto.AeadOpenError, std.Malformed } {
+    try {
+        let _ = open(decaps_key, sealed)?
+        false
+    } catch { std.crypto.AeadOpenError.BadTag => true, _ => ? }
+}
+
+/// Prints one line.
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+/// The first bytes of `bytes` as hex, with the total length.
+fn preview(bytes: [u8]) -> str { "${std.enc.hex_str(bytes[0..16])}... (${bytes.len()} bytes)" }
+
+/// The whole conversation.
+fn run() needs { std.sys.Random, std.sys.Stdio }
+    fails { mlkem.Error, std.crypto.HkdfError, std.crypto.AeadSealError, std.crypto.AeadOpenError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    say("1. Bob makes a key pair and publishes the encapsulation key.")?
+    let bob = mlkem.keygen(SET)?
+    say("   Encapsulation key: ${preview(bob.encaps_key)}")?
+    say("   Decapsulation key: kept secret (${bob.decaps_key.len()} bytes)")?
+
+    say("2. Alice seals a note to Bob's key.")?
+    let sealed = seal(bob.encaps_key, "The package arrives on Thursday.")?
+    say("   KEM ciphertext:    ${preview(sealed.kem_ciphertext)}")?
+    say("   Encrypted note:    ${preview(sealed.encrypted)}")?
+
+    say("3. Bob opens it with his decapsulation key.")?
+    say("   Bob reads: ${open(bob.decaps_key, sealed)?}")?
+
+    say("4. Someone else's key does not open it.")?
+    let eve = mlkem.keygen(SET)?
+    say("   Eve is rejected: ${is_rejected(eve.decaps_key, sealed)?}")?
+
+    say("5. A KEM ciphertext changed in transit does not open it either.")?
+    let tampered = SealedNote { kem_ciphertext: sealed.kem_ciphertext.clone(), encrypted: sealed.encrypted.clone() }
+    tampered.kem_ciphertext[0] = tampered.kem_ciphertext[0] ^ 1
+    say("   Bob rejects the tampered note: ${is_rejected(bob.decaps_key, tampered)?}")?
+
+    say("6. An encapsulation key that is not well-formed is refused before use.")?
+    let forged = bob.encaps_key.clone()
+    forged[0] = 0xff
+    forged[1] = 0xff
+    let refused = try {
+        mlkem.check_encaps_key(SET, forged)?
+        false
+    } catch { mlkem.Error.BadEncapsKey => true, mlkem.Error.BadDecapsKey | mlkem.Error.BadCiphertext => false }
+    say("   Alice refuses the forged key: $refused")?
+
+    say("7. The three sizes, in bytes.")?
+    for set in [mlkem.ParamSet.Mlkem512, mlkem.ParamSet.Mlkem768, mlkem.ParamSet.Mlkem1024] {
+        let sizes = "encapsulation key ${set.encaps_key_len()}, decapsulation key ${set.decaps_key_len()}, ciphertext ${set.ciphertext_len()}"
+        say("   ${set.name()}: $sizes")?
+    }
+
+    std.crypto.Wipe.wipe_in_place(mut bob.decaps_key)
+    std.crypto.Wipe.wipe_in_place(mut eve.decaps_key)
+}
+
+/// Reports why the example stopped and gives the exit status for a failure.
+fn stopped(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("sealed-note: $why")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    try {
+        run()?
+        0
+    } catch {
+        mlkem.Error.BadEncapsKey => stopped("the encapsulation key is not well-formed"),
+        mlkem.Error.BadDecapsKey => stopped("the decapsulation key is not well-formed"),
+        mlkem.Error.BadCiphertext => stopped("the KEM ciphertext has the wrong length"),
+        std.crypto.HkdfError.OutputTooLong => stopped("the cipher key is longer than HKDF can produce"),
+        std.crypto.AeadSealError.InputTooLong => stopped("the note is too long to encrypt"),
+        std.crypto.AeadOpenError.BadTag => stopped("the note was not sealed to this key"),
+        std.crypto.AeadOpenError.InputTooLong => stopped("the note is too long to decrypt"),
+        std.os.Errno { code } => stopped("the system gave no random bytes (errno $code)"),
+        std.Malformed { .. } => stopped("the decrypted note is not text"),
+        std.sys.IoError { .. } => 1,
+    }
+}

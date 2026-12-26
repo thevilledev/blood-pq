@@ -1,0 +1,4 @@
+Workspace {
+    members: ["mlkem", "xwing", "wycheproof", "examples/*"]
+    toolchain: "0.0.23"
+}

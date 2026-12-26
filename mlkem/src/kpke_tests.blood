@@ -1,0 +1,49 @@
+/// Tests for K-PKE on its own. The known answers for it are covered through
+/// the public functions in `mlkem_tests.blood`.
+namespace mlkem
+
+test "decrypting an encryption returns the message, for every parameter set" (seed: u64) {
+    for set in ALL_SETS {
+        let p = params_of(set)
+        let d = std.rand.stream_bytes(seed * 4 + 600, 32)
+        let m = std.rand.stream_bytes(seed * 4 + 601, 32)
+        let r = std.rand.stream_bytes(seed * 4 + 602, 32)
+        let ek: Vec<u8> = Vec.filled(384 * p.k + 32, 0u8)
+        let dk: Vec<u8> = Vec.filled(384 * p.k, 0u8)
+        let c: Vec<u8> = Vec.filled(set.ciphertext_len(), 0u8)
+        kpke_keygen(p, d, mut ek, mut dk)
+        kpke_encrypt(p, ek, m, r, mut c)
+        assert kpke_decrypt(p, dk, c) == m
+
+        // Different randomness hides the same message behind a different ciphertext.
+        let c_again: Vec<u8> = Vec.filled(set.ciphertext_len(), 0u8)
+        kpke_encrypt(p, ek, m, d, mut c_again)
+        assert c_again != c
+        assert kpke_decrypt(p, dk, c_again) == m
+    }
+}
+
+test "the all-zero and all-one messages survive" {
+    for set in ALL_SETS {
+        let p = params_of(set)
+        let ek: Vec<u8> = Vec.filled(384 * p.k + 32, 0u8)
+        let dk: Vec<u8> = Vec.filled(384 * p.k, 0u8)
+        let c: Vec<u8> = Vec.filled(set.ciphertext_len(), 0u8)
+        kpke_keygen(p, [1u8; 32], mut ek, mut dk)
+        for fill in [0x00u8, 0xff] {
+            let m: [u8; 32] = [fill; 32]
+            kpke_encrypt(p, ek, m, [2u8; 32], mut c)
+            assert kpke_decrypt(p, dk, c) == m
+        }
+    }
+}
+
+test "the matrix is the same for both sides and differs entry by entry" {
+    let rho: [u8; 32] = [4u8; 32]
+    let a = expand_matrix(4, rho)
+    assert a[1][2] == sample_ntt(rho, 2, 1)
+    assert a[1][2] != a[2][1]
+    let small = expand_matrix(2, rho)
+    assert small[1][0] == a[1][0]
+    assert small[2][0] == POLY_ZERO
+}

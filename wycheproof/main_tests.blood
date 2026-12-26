@@ -1,0 +1,98 @@
+namespace wycheproof
+
+// The runner is only worth something if it reports a wrong answer. These
+// tests hand it small files in Wycheproof's shape, some of them wrong.
+
+/// A Wycheproof file holding the given vectors.
+fn file_of(vectors: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("{\"testGroups\":[{\"tests\":[$vectors]}]}")?
+}
+
+/// The first X25519 vector of RFC 7748 §5.2, with `shared` as its result.
+fn rfc7748_vector(id: u64, shared: str) -> str {
+    let secret = "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"
+    let point = "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"
+    "{\"tcId\":$id,\"result\":\"valid\",\"private\":\"$secret\",\"public\":\"$point\",\"shared\":\"$shared\"}"
+}
+
+const RFC7748_SHARED: str = "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"
+const WRONG_SHARED: str = "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28553"
+
+test "a right X25519 answer passes and a wrong one is reported, in every X25519 run" {
+    let file = file_of("${rfc7748_vector(1, RFC7748_SHARED)},${rfc7748_vector(2, WRONG_SHARED)}")?
+    for kind in [Kind.X25519, .XWingKey] {
+        let tally = run_vectors(file, kind, .Mlkem768)?
+        assert tally.passed == 1
+        assert tally.failed.len() == 1 && tally.failed[0] == 2
+    }
+}
+
+test "a low-order point passes only where it is refused" {
+    // The point 1 sends every secret to zero.
+    let secret = "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"
+    let one = "0100000000000000000000000000000000000000000000000000000000000000"
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let low = "{\"tcId\":1,\"result\":\"acceptable\",\"private\":\"$secret\",\"public\":\"$one\",\"shared\":\"$zero\"}"
+    for kind in [Kind.X25519, .XWingKey, .XWingCiphertext] {
+        let tally = run_vectors(file_of(low)?, kind, .Mlkem768)?
+        assert tally.passed == 1 && tally.failed.len() == 0
+    }
+
+    // An ordinary point claimed to give zero: X-Wing accepts it, so the vector fails.
+    let ordinary = "{\"tcId\":9,\"result\":\"acceptable\",\"private\":\"$secret\",\"public\":\"${RFC7748_SHARED}\",\"shared\":\"$zero\"}"
+    for kind in [Kind.X25519, .XWingKey, .XWingCiphertext] {
+        let tally = run_vectors(file_of(ordinary)?, kind, .Mlkem768)?
+        assert tally.passed == 0 && tally.failed[0] == 9
+    }
+}
+
+/// One ML-KEM vector with every field a kind might read.
+fn mlkem_vector(id: u64, result: str, seed: str, m: str, ek: str, dk: str, c: str, k: str) -> str {
+    "{\"tcId\":$id,\"result\":\"$result\",\"seed\":\"$seed\",\"m\":\"$m\",\"ek\":\"$ek\",\"dk\":\"$dk\",\"c\":\"$c\",\"K\":\"$k\"}"
+}
+
+test "ML-KEM answers that are wrong, or accepted when they should be refused, are reported" {
+    for set in [mlkem.ParamSet.Mlkem512, .Mlkem768, .Mlkem1024] {
+        let seed_bytes: [u8; 64] = [7u8; 64]
+        let m_bytes: [u8; 32] = [8u8; 32]
+        let keys = mlkem.keygen_from_seed(set, seed_bytes)
+        let sent = mlkem.encapsulate_deterministic(set, keys.encaps_key, m_bytes)?
+        let seed = std.enc.hex_str(seed_bytes)
+        let m = std.enc.hex_str(m_bytes)
+        let ek = std.enc.hex_str(keys.encaps_key)
+        let dk = std.enc.hex_str(keys.decaps_key)
+        let c = std.enc.hex_str(sent.ciphertext)
+        let k = std.enc.hex_str(sent.shared_secret)
+        let zeros = std.enc.hex_str([0u8; 32])
+
+        // Key generation: the right keys, then the two keys the wrong way round.
+        let right_keys = mlkem_vector(1, "valid", seed, m, ek, dk, c, k)
+        let swapped_keys = mlkem_vector(2, "valid", seed, m, dk, ek, c, k)
+        let tally = run_vectors(file_of("$right_keys,$swapped_keys")?, .KeyGen, set)?
+        assert tally.passed == 1 && tally.failed.len() == 1 && tally.failed[0] == 2
+
+        // Right; a wrong secret; a good input marked as one to refuse; and a
+        // ciphertext of the wrong length, which decapsulation rightly refuses.
+        let right = mlkem_vector(1, "valid", seed, m, ek, dk, c, k)
+        let wrong_secret = mlkem_vector(2, "valid", seed, m, ek, dk, c, zeros)
+        let wrongly_accepted = mlkem_vector(3, "invalid", seed, m, ek, dk, c, k)
+        let short_ciphertext = mlkem_vector(4, "invalid", seed, m, ek, dk, "00", "")
+        let file = file_of("$right,$wrong_secret,$wrongly_accepted,$short_ciphertext")?
+        for kind in [Kind.Encaps, .Decaps, .DecapsFromKey] {
+            let tally = run_vectors(file, kind, set)?
+            // Encapsulation does not read the ciphertext, so vector 4 is one
+            // more good input marked as one to refuse.
+            let wanted_passes = if kind == .Encaps { 1 } else { 2 }
+            assert tally.passed == wanted_passes
+            assert tally.failed[0] == 2 && tally.failed[1] == 3
+        }
+    }
+}
+
+test "a file of the wrong shape is refused, not passed" {
+    let unreadable = try {
+        let _ = run_vectors(std.json.Value.parse("{\"tests\":[]}")?, .KeyGen, .Mlkem768)?
+        false
+    } catch { Unreadable.Shape { .. } => true, _ => ? }
+    assert unreadable
+}

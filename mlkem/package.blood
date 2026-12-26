@@ -1,0 +1,11 @@
+// ML-KEM (FIPS 203) for Blood.
+//
+// `caps: [.Random]` because `keygen` and `encapsulate` draw random bytes from
+// the system. Nothing else in the package touches the host. A project that
+// depends on it grants the same on its `Dep`, which `--caps Random` writes.
+Package {
+    name: "mlkem"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Random]
+}

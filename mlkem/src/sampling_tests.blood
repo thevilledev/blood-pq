@@ -1,0 +1,62 @@
+/// Tests for deriving polynomials from seeds.
+namespace mlkem
+
+priv const RHO_HEX: str = "d299db5e46ed35dcf81d006d0c692f28094d486bda40a6006b80e5a9b363dd50"
+priv const SIGMA_HEX: str = "f44334e62a6ed36f8f6985b6d5090ac2671b2faa658ae3d697f99c92d72bfa69"
+
+test "sample_ntt matches the reference" {
+    assert poly_hash(sample_ntt(bytes32_of(RHO_HEX), 1, 2)) == "9f17236e593863dd38355222bdb8defb254a81d95cd57c6dc784221fd7d94d18"
+}
+
+test "sample_ntt gives numbers below q and depends on both index bytes" (seed: u64) {
+    let rho = std.rand.stream_bytes(seed + 300, 32)
+    let a = sample_ntt(rho, 0, 1)
+    for i in 0..N { assert a[i].to_u64() < Q }
+    assert a == sample_ntt(rho, 0, 1)
+    assert a != sample_ntt(rho, 1, 0)
+    assert a != sample_ntt(rho, 0, 0)
+}
+
+test "sample_noise matches the reference for both noise widths" {
+    let sigma = bytes32_of(SIGMA_HEX)
+    assert poly_hash(sample_noise(2, sigma, 5)) == "15a27824c18831ac33b8067a92d1c96fa5c588256b9ab4ddd9abc9bc61b1e44a"
+    assert poly_hash(sample_noise(3, sigma, 5)) == "7d35f2b8e80635307d510639e2abde94e9f3fbe72e45ca31aeab4d93f57a6ea6"
+}
+
+test "noise coefficients lie between -eta and eta" (seed: u64) {
+    let sigma = std.rand.stream_bytes(seed + 400, 32)
+    for eta in [2u64, 3] {
+        let f = sample_noise(eta, sigma, seed.to_u8())
+        let seen_nonzero = false
+        for i in 0..N {
+            let c = f[i].to_u64()
+            assert c <= eta || c >= Q - eta
+            if c != 0 { seen_nonzero = true }
+        }
+        assert seen_nonzero
+        assert f != sample_noise(eta, sigma, seed.to_u8() + 1)
+    }
+}
+
+test "the noise sampler counts bits as the standard says" {
+    // All zeros and all ones both give ones-minus-ones = 0 everywhere.
+    assert sample_poly_cbd(2, [0u8; 128]) == POLY_ZERO
+    assert sample_poly_cbd(2, [0xffu8; 128]) == POLY_ZERO
+    assert sample_poly_cbd(3, [0xffu8; 192]) == POLY_ZERO
+
+    // eta = 2 reads four bits per coefficient: low two minus high two.
+    // 0x03 is bits 1,1,0,0 then 0,0,0,0: coefficient 0 is +2, coefficient 1 is 0.
+    // 0xc0 is 0,0,0,0 then 0,0,1,1: coefficient 2 is 0, coefficient 3 is -2.
+    let data: [u8; 128] = [0u8; 128]
+    data[0] = 0x03
+    data[1] = 0xc0
+    let f = sample_poly_cbd(2, data)
+    assert f[0] == 2 && f[1] == 0 && f[2] == 0 && f[3] == 3327
+
+    // eta = 3 reads six bits: 0b000_111 is +3, and 0b111_000 is -3.
+    let wide: [u8; 192] = [0u8; 192]
+    wide[0] = 0x07
+    wide[1] = 0x0e // bits 9..11 set: the high half of coefficient 1
+    let g = sample_poly_cbd(3, wide)
+    assert g[0] == 3 && g[1] == 3326
+}

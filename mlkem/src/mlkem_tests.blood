@@ -1,0 +1,426 @@
+/// Tests for the public ML-KEM functions.
+///
+/// Every expected value comes from `tools/vectors.py`, which computes it with a
+/// Python transcription of FIPS 203 and checks that transcription against
+/// kyber-py, OpenSSL and a vector published with Go's crypto/mlkem.
+///
+/// Keys and ciphertexts are a kilobyte or more, so the tests compare their
+/// SHA3-256 hashes instead of spelling them out.
+namespace mlkem
+
+priv const ALL_SETS: [ParamSet; 3] = [ParamSet.Mlkem512, ParamSet.Mlkem768, ParamSet.Mlkem1024]
+
+priv fn seed_of(hex: str) -> [u8; 64] {
+    let fixed: [u8; 64] = [0u8; 64]
+    copy_bytes(mut fixed, std.text.from_hex(hex) ?? [])
+    fixed
+}
+
+priv fn bytes32_of(hex: str) -> [u8; 32] {
+    let fixed: [u8; 32] = [0u8; 32]
+    copy_bytes(mut fixed, std.text.from_hex(hex) ?? [])
+    fixed
+}
+
+priv fn sha3_hex(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha3_256(data)) }
+
+/// A seed that differs for every `stream`, for tests that just need some key.
+priv fn test_seed(stream: u64) -> [u8; 64] {
+    let fixed: [u8; 64] = [0u8; 64]
+    copy_bytes(mut fixed, std.rand.stream_bytes(stream, 64))
+    fixed
+}
+
+/// The answers `tools/vectors.py` prints for one seed and one `m`.
+priv struct KnownAnswer {
+    seed: str
+    m: str
+    encaps_key_hash: str
+    decaps_key_hash: str
+    ciphertext_hash: str
+    shared_secret: str
+    /// What decapsulation returns once bit 0 of the ciphertext is flipped.
+    after_bit_flip: str
+}
+
+priv fn check_known_answer(set: ParamSet, want: KnownAnswer) fails { Error } {
+    let keys = keygen_from_seed(set, seed_of(want.seed))
+    assert sha3_hex(keys.encaps_key) == want.encaps_key_hash
+    assert sha3_hex(keys.decaps_key) == want.decaps_key_hash
+
+    let sent = encapsulate_deterministic(set, keys.encaps_key, bytes32_of(want.m))?
+    assert sha3_hex(sent.ciphertext) == want.ciphertext_hash
+    assert std.enc.hex_str(sent.shared_secret) == want.shared_secret
+    assert std.enc.hex_str(decapsulate(set, keys.decaps_key, sent.ciphertext)?) == want.shared_secret
+
+    let damaged = sent.ciphertext.clone()
+    damaged[0] = damaged[0] ^ 1
+    assert std.enc.hex_str(decapsulate(set, keys.decaps_key, damaged)?) == want.after_bit_flip
+}
+
+/// The accumulated test from Go's crypto/mlkem: `rounds` rounds of key
+/// generation, encapsulation, decapsulation and decapsulation of a random
+/// ciphertext, every input drawn from one SHAKE128 stream, all outputs hashed
+/// together. One hash stands in for megabytes of vectors.
+priv fn accumulated(set: ParamSet, rounds: u64) -> str fails { Error } {
+    let source = std.crypto.Shake128.new()
+    let outputs = std.crypto.Shake128.new()
+    let seed: [u8; 64] = [0u8; 64]
+    let m: [u8; 32] = [0u8; 32]
+    let random_ciphertext: Vec<u8> = Vec.filled(set.ciphertext_len(), 0u8)
+
+    for _ in 0..rounds {
+        source.squeeze(mut seed)
+        let keys = keygen_from_seed(set, seed)
+        outputs.update(keys.encaps_key)
+
+        source.squeeze(mut m)
+        let sent = encapsulate_deterministic(set, keys.encaps_key, m)?
+        outputs.update(sent.ciphertext)
+        outputs.update(sent.shared_secret)
+        assert decapsulate(set, keys.decaps_key, sent.ciphertext)? == sent.shared_secret
+
+        source.squeeze(mut random_ciphertext)
+        outputs.update(decapsulate(set, keys.decaps_key, random_ciphertext)?)
+    }
+
+    let digest: [u8; 32] = [0u8; 32]
+    outputs.squeeze(mut digest)
+    std.enc.hex_str(digest)
+}
+
+/// Whether `encapsulate_deterministic` refuses `encaps_key`.
+priv fn refuses_encaps_key(set: ParamSet, encaps_key: [u8]) -> bool {
+    try {
+        let _ = encapsulate_deterministic(set, encaps_key, [7u8; 32])?
+        false
+    } catch { e => e == .BadEncapsKey }
+}
+
+/// What `decapsulate` fails with, or `.None` if it succeeds.
+priv fn decapsulate_error(set: ParamSet, decaps_key: [u8], ciphertext: [u8]) -> Option<Error> {
+    try {
+        let _ = decapsulate(set, decaps_key, ciphertext)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+/// The public functions under heap budgets: two vectors for a key pair, one
+/// for a ciphertext, and nothing at all for decapsulating or checking.
+@budget(max_heap_allocs: 2)
+priv fn keygen_within_budget(set: ParamSet, seed: [u8; 64]) -> KeyPair { keygen_from_seed(set, seed) }
+
+@budget(max_heap_allocs: 1)
+priv fn encapsulate_within_budget(set: ParamSet, encaps_key: [u8], m: [u8; 32]) -> Encapsulation fails { Error } {
+    encapsulate_deterministic(set, encaps_key, m)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decapsulate_within_budget(set: ParamSet, decaps_key: [u8], ciphertext: [u8]) -> [u8; 32] fails { Error } {
+    check_decaps_key(set, decaps_key)?
+    decapsulate(set, decaps_key, ciphertext)?
+}
+
+test "ML-KEM-512 matches the reference on fixed inputs" {
+    check_known_answer(.Mlkem512, KnownAnswer {
+        seed: "7cee902544c262f5e6bea25c260524d78dc7ed89a3059393b19a9cf3857148609911fe5557f27f7b5130efc8aa1a67ac19e73a45daff02ee6f7ec2b291740019",
+        m: "2e0bb3f022f9864f0908ab242c30441fb57b150262808d2d80199d0df2a3753c",
+        encaps_key_hash: "a4a01e15cdfb5f317700069d6b524394740f4ac4fb361f623551e5da7b41834e",
+        decaps_key_hash: "ae03d4c3a3601591258af8b65da1827945706b7d1e4d92e7c819b4d0162ddfae",
+        ciphertext_hash: "56cbf3fa5f2db0b04fb220c916835cb69731cc38674a97e24c8578dcd3f2f3d9",
+        shared_secret: "f78b6834aaebd0295d37390376c767ab9dadb285f1dc1105ecbbaffb3fa4d173",
+        after_bit_flip: "873eec6251eb43f0b9856f6fe595d571a18e98466bb1874fc7b212c44e96f58b",
+    })?
+    check_known_answer(.Mlkem512, KnownAnswer {
+        seed: "7906834d3b924c6ec220f6d17bb29cb5501f9540b9d655634121e819e0bb3646fc75d7ab2254626a53b1754fd571abaeff82442ad3998609a7cbd68133db01a2",
+        m: "4722ceaf06c57bf5e82048eb01eee43482ba70c1bdb291d8663288fc6621d082",
+        encaps_key_hash: "fdd2db64c4422f4d49b6607be3dba8d55e787f0d57dd5df8d4babc552976bfb2",
+        decaps_key_hash: "2f20bf681197bc7fc269efe69d3514b636078490e4a3116561a93fa3af0548df",
+        ciphertext_hash: "b7e9a10f56dd7964523d22ea51f1315f11b8b3e7b23c4649ccbd12281f367df6",
+        shared_secret: "ad2b8ca9f986fc7cbac0e5fce83717b1333adc9e5d51f100566bdc46e11fb0d7",
+        after_bit_flip: "c7522095672ea86e1d79d2e032bb49e5c4e0e84cc7b3af332af91ea54c4816fc",
+    })?
+}
+
+test "ML-KEM-768 matches the reference on fixed inputs" {
+    check_known_answer(.Mlkem768, KnownAnswer {
+        seed: "3205534f7415c1349f68c48ad6e93d0e395db749dfd2dbf10feda729f9ce7cc1f5f1acee199deb4bf374181441e0f8a25c8bc32bb7b6f374d97c520f1cec2aaa",
+        m: "2997d2b9b04c216740dee6057378b0d30753c04e2f7faf19e5cd782a3e6fffd6",
+        encaps_key_hash: "0eccb7f838dedaadb1e78f302a56e11d1800b37e10d3a92ce16a07d38f7e5315",
+        decaps_key_hash: "a299f8fbada9770ac8c1cb3f869dbfec31312c1bf56f874d3b5b28120a99f510",
+        ciphertext_hash: "83cf037ab29905c173c556ea32431fc47a9abd545745071a1da9da34ed35520e",
+        shared_secret: "dc84f36768c0a826bcacd99f2e838aaff2b26e7c1551f40bea18f11aeb47413f",
+        after_bit_flip: "a2c3ff72ad1b013daada7b14b3b8a69e14e80488277b8408a2b06f52efb4930f",
+    })?
+    check_known_answer(.Mlkem768, KnownAnswer {
+        seed: "b3ed323949156fe3c01f39dfedc280f0146b5dfa4a736f67094c9d3b6c590ba1eee1193b1d7b6ebeb909fd4fa1ef51ccd3476bc083145e48d6ecf9c74778cd46",
+        m: "763ab045ed93cfd5182d7767d6969a46a18b690d859cb1d1d33b1e45f863ad76",
+        encaps_key_hash: "9ec8b8d138ddb99e8d779fab86bfb47894f49389ac4b54dc77843b442dedef92",
+        decaps_key_hash: "331c0c39da1e860a2c5b5a184b4b7f97827f044c5e4991dd67ac9f5d36a61c49",
+        ciphertext_hash: "3eecd741e816f94a631b6be583fe30d79164e1c4f7851aa96b250f483ad0f5ec",
+        shared_secret: "0f1ec927a24c452f8483fcae378c5d75a097ec3d01b3371fca4eae2a84710f0e",
+        after_bit_flip: "d63b168a7fe4e73cb1ae7e158d0dc5e07e9d347b1d51389a0fb38661dc244734",
+    })?
+}
+
+test "ML-KEM-1024 matches the reference on fixed inputs" {
+    check_known_answer(.Mlkem1024, KnownAnswer {
+        seed: "9431552a1c5eea238bd455e26479dc432f4911c431e76c58ed26df38fa7be5752df8bde7c81cfc5abf0853cb2c82fbdf4b6484468c33e4cbd7a4738db08268c0",
+        m: "d7f83a4f635dc84fa888744dd5959894d7a214c8ea3170549fa564476b13e8b0",
+        encaps_key_hash: "2a8b76aafab8452fb9658fab9aecb309083938569d2183b8341594c58bd3d505",
+        decaps_key_hash: "08ad9e10df4d948b021243bd5351757c189b6a9715d449a315b219de115a4f6b",
+        ciphertext_hash: "61d05e8c32a1a582c1832c06d23db42cbaa7fc554d3284a38f97dc57941e4899",
+        shared_secret: "5a268d9e11d171586798a73c04d6dbbad2e25c13dae5ae0ad05cf548c7024b29",
+        after_bit_flip: "771b5c72cc64a7f8520a6ee7ce889805fff148fc2914962cbb54c13af140e38c",
+    })?
+    check_known_answer(.Mlkem1024, KnownAnswer {
+        seed: "4d8c3c6e6fc9731f0e158293074233853f279088be132ec2d06292d37ff7ab77b9a25113b0a9e563fc99fef9fa82b5ef480ac3a6fd0aec33f5ec6fcffdc57a78",
+        m: "8e1f4807cff1aea0a02f8086317dd5412876854659c6fa366bf50101bf52bb15",
+        encaps_key_hash: "13d70f77f812cbf02df12968dd8b257c12076fccbc16d87742d4d823b70c45b7",
+        decaps_key_hash: "09a358bb84be159a7127e5891e8433fea008ec523bbc2590380246cb1534fcd9",
+        ciphertext_hash: "0e74b873a153d07e1ff3337b1fb125179fa0829f0c29d3d69683d5b382eab84f",
+        shared_secret: "ad4604d52075422697b87d5b84dfa76b68eb255ff9d3ecf7fd04e0a54cbb74db",
+        after_bit_flip: "7d93350324a7221ac892d5b7d1097099fb8282dcf2b398a668034421792aebd6",
+    })?
+}
+
+// The ML-KEM-768 hash below is the one in Go's TestAccumulated. The other two
+// come from the same procedure run by tools/vectors.py.
+test "100 accumulated rounds match the published ML-KEM-768 hash" {
+    assert accumulated(.Mlkem768, 100)? == "1114b1b6699ed191734fa339376afa7e285c9e6acf6ff0177d346696ce564415"
+}
+
+test "100 accumulated rounds match the reference for ML-KEM-512" {
+    assert accumulated(.Mlkem512, 100)? == "86b1b4703b8ffef6f7f3290c6dbce4ad954498a0673ded401a94828e8c519a59"
+}
+
+test "100 accumulated rounds match the reference for ML-KEM-1024" {
+    assert accumulated(.Mlkem1024, 100)? == "800018fec3e2723f73f1d657fe239b4d5d8782efaade297e8cd448e54cc2ac00"
+}
+
+// Ten thousand rounds, as Go's TestAccumulated runs by default. A few seconds
+// with `--release` and minutes without, hence the tag and the long timeout.
+@tag("slow")
+@timeout(ms: 600000)
+test "10,000 accumulated rounds match the published ML-KEM-768 hash" {
+    assert accumulated(.Mlkem768, 10000)? == "8a518cc63da366322a8e7a818c7a0d63483cb3528d34a4cf42f35d5ad73f22fc"
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "10,000 accumulated rounds match the reference for ML-KEM-512" {
+    assert accumulated(.Mlkem512, 10000)? == "e0112db334d4240ca6feed5b0beab1318925edd4ff7d840c2ebe6d61971fc14c"
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "10,000 accumulated rounds match the reference for ML-KEM-1024" {
+    assert accumulated(.Mlkem1024, 10000)? == "f1a3925c9cf8538bb104c56efb2f5ecb74cc3df25087460b73f6c873e96bcb6a"
+}
+
+test "sizes are the ones in FIPS 203 Table 3" {
+    assert ParamSet.Mlkem512.encaps_key_len() == 800
+    assert ParamSet.Mlkem512.decaps_key_len() == 1632
+    assert ParamSet.Mlkem512.ciphertext_len() == 768
+    assert ParamSet.Mlkem768.encaps_key_len() == 1184
+    assert ParamSet.Mlkem768.decaps_key_len() == 2400
+    assert ParamSet.Mlkem768.ciphertext_len() == 1088
+    assert ParamSet.Mlkem1024.encaps_key_len() == 1568
+    assert ParamSet.Mlkem1024.decaps_key_len() == 3168
+    assert ParamSet.Mlkem1024.ciphertext_len() == 1568
+    assert ParamSet.Mlkem512.name() == "ML-KEM-512"
+    assert ParamSet.Mlkem768.name() == "ML-KEM-768"
+    assert ParamSet.Mlkem1024.name() == "ML-KEM-1024"
+    for set in ALL_SETS {
+        let keys = keygen_from_seed(set, test_seed(1))
+        assert keys.encaps_key.len() == set.encaps_key_len()
+        assert keys.decaps_key.len() == set.decaps_key_len()
+        let sent = encapsulate_deterministic(set, keys.encaps_key, [1u8; 32])?
+        assert sent.ciphertext.len() == set.ciphertext_len()
+    }
+}
+
+test "both sides get the same secret from fresh random keys" {
+    provide { std.sys.Random.Live } {
+        for set in ALL_SETS {
+            let keys = keygen(set)?
+            let sent = encapsulate(set, keys.encaps_key)?
+            assert decapsulate(set, keys.decaps_key, sent.ciphertext)? == sent.shared_secret
+
+            // Fresh randomness every time: new keys, new ciphertext, new secret.
+            let other_keys = keygen(set)?
+            let sent_again = encapsulate(set, keys.encaps_key)?
+            assert other_keys.encaps_key != keys.encaps_key
+            assert sent_again.ciphertext != sent.ciphertext
+            assert sent_again.shared_secret != sent.shared_secret
+        }
+    }
+}
+
+test "a seed always gives the same key pair" (seed: u64) {
+    for set in ALL_SETS {
+        let first = keygen_from_seed(set, test_seed(seed))
+        let second = keygen_from_seed(set, test_seed(seed))
+        let other = keygen_from_seed(set, test_seed(seed + 100))
+        assert first.encaps_key == second.encaps_key
+        assert first.decaps_key == second.decaps_key
+        assert first.encaps_key != other.encaps_key
+    }
+}
+
+test "the decapsulation key holds the encapsulation key, its hash and the seed's second half" {
+    for set in ALL_SETS {
+        let seed = test_seed(2)
+        let keys = keygen_from_seed(set, seed)
+        let ek_len = set.encaps_key_len()
+        let ek_at = set.decaps_key_len() - 64 - ek_len
+        assert keys.decaps_key[ek_at..ek_at + ek_len] == keys.encaps_key
+        assert std.enc.hex_str(keys.decaps_key[ek_at + ek_len..ek_at + ek_len + 32]) == sha3_hex(keys.encaps_key)
+        assert keys.decaps_key[ek_at + ek_len + 32..] == seed[32..64]
+    }
+}
+
+test "a damaged ciphertext gives a different secret, not an error" (seed: u64) {
+    for set in ALL_SETS {
+        let keys = keygen_from_seed(set, test_seed(seed))
+        let sent = encapsulate_deterministic(set, keys.encaps_key, [9u8; 32])?
+        // A different byte and bit each time, including the last byte.
+        let positions: [u64; 3] = [seed * 97 % sent.ciphertext.len(), sent.ciphertext.len() / 2, sent.ciphertext.len() - 1]
+        for at in positions {
+            let damaged = sent.ciphertext.clone()
+            damaged[at] = damaged[at] ^ (1u8 << (seed % 8).to_u8())
+            let got = decapsulate(set, keys.decaps_key, damaged)?
+            assert got != sent.shared_secret
+            // The stand-in secret is fixed by the key and the ciphertext.
+            assert got == decapsulate(set, keys.decaps_key, damaged)?
+        }
+    }
+}
+
+test "a ciphertext for someone else's key gives a different secret" {
+    for set in ALL_SETS {
+        let mine = keygen_from_seed(set, test_seed(3))
+        let theirs = keygen_from_seed(set, test_seed(4))
+        let sent = encapsulate_deterministic(set, theirs.encaps_key, [5u8; 32])?
+        assert decapsulate(set, mine.decaps_key, sent.ciphertext)? != sent.shared_secret
+    }
+}
+
+test "inputs of the wrong length are refused" {
+    for set in ALL_SETS {
+        let keys = keygen_from_seed(set, test_seed(5))
+        let sent = encapsulate_deterministic(set, keys.encaps_key, [5u8; 32])?
+        let ek_len = set.encaps_key_len()
+        let dk_len = set.decaps_key_len()
+        let ct_len = set.ciphertext_len()
+
+        assert refuses_encaps_key(set, keys.encaps_key[0..ek_len - 1])
+        assert refuses_encaps_key(set, keys.encaps_key[0..0])
+        assert refuses_encaps_key(set, Vec.filled(ek_len + 1, 0u8))
+
+        assert decapsulate_error(set, keys.decaps_key[0..dk_len - 1], sent.ciphertext) == .Some(.BadDecapsKey)
+        assert decapsulate_error(set, keys.decaps_key[0..0], sent.ciphertext) == .Some(.BadDecapsKey)
+        assert decapsulate_error(set, keys.encaps_key, sent.ciphertext) == .Some(.BadDecapsKey)
+
+        assert decapsulate_error(set, keys.decaps_key, sent.ciphertext[0..ct_len - 1]) == .Some(.BadCiphertext)
+        assert decapsulate_error(set, keys.decaps_key, sent.ciphertext[0..0]) == .Some(.BadCiphertext)
+        assert decapsulate_error(set, keys.decaps_key, Vec.filled(ct_len + 1, 0u8)) == .Some(.BadCiphertext)
+        assert decapsulate_error(set, keys.decaps_key, sent.ciphertext) == .None
+    }
+}
+
+test "keys and ciphertexts of another parameter set are refused" {
+    let small = keygen_from_seed(.Mlkem512, test_seed(6))
+    let large = keygen_from_seed(.Mlkem1024, test_seed(6))
+    let sent_small = encapsulate_deterministic(.Mlkem512, small.encaps_key, [5u8; 32])?
+    assert refuses_encaps_key(.Mlkem768, small.encaps_key)
+    assert refuses_encaps_key(.Mlkem768, large.encaps_key)
+    assert decapsulate_error(.Mlkem768, small.decaps_key, sent_small.ciphertext) == .Some(.BadDecapsKey)
+    assert decapsulate_error(.Mlkem1024, large.decaps_key, sent_small.ciphertext) == .Some(.BadCiphertext)
+}
+
+test "an encapsulation key holding a number that is not below q is refused" {
+    for set in ALL_SETS {
+        let keys = keygen_from_seed(set, test_seed(7))
+        let k = (set.encaps_key_len() - 32) / 384
+
+        // The first 12-bit number of each polynomial, set to q and to 4095.
+        for poly in 0..k {
+            let is_q = keys.encaps_key.clone()
+            is_q[384 * poly] = 0x01
+            is_q[384 * poly + 1] = (is_q[384 * poly + 1] & 0xf0) | 0x0d
+            assert refuses_encaps_key(set, is_q)
+
+            let is_4095 = keys.encaps_key.clone()
+            is_4095[384 * poly] = 0xff
+            is_4095[384 * poly + 1] = is_4095[384 * poly + 1] | 0x0f
+            assert refuses_encaps_key(set, is_4095)
+        }
+
+        // The last number of the last polynomial, which sits in the high bits.
+        let last = keys.encaps_key.clone()
+        last[384 * k - 1] = 0xff
+        last[384 * k - 2] = last[384 * k - 2] | 0xf0
+        assert refuses_encaps_key(set, last)
+
+        // q - 1 is the largest number allowed.
+        let largest = keys.encaps_key.clone()
+        largest[0] = 0x00
+        largest[1] = (largest[1] & 0xf0) | 0x0d
+        assert !refuses_encaps_key(set, largest)
+
+        // The trailing 32 bytes are a seed, and any value there is fine.
+        let other_seed = keys.encaps_key.clone()
+        for i in 384 * k..384 * k + 32 { other_seed[i] = 0xff }
+        assert !refuses_encaps_key(set, other_seed)
+    }
+}
+
+test "a decapsulation key that was damaged in storage is refused" {
+    for set in ALL_SETS {
+        let keys = keygen_from_seed(set, test_seed(8))
+        let sent = encapsulate_deterministic(set, keys.encaps_key, [5u8; 32])?
+        let ek_len = set.encaps_key_len()
+        let ek_at = set.decaps_key_len() - 64 - ek_len
+
+        let bad_ek = keys.decaps_key.clone()
+        bad_ek[ek_at + 10] = bad_ek[ek_at + 10] ^ 1
+        assert decapsulate_error(set, bad_ek, sent.ciphertext) == .Some(.BadDecapsKey)
+
+        let bad_hash = keys.decaps_key.clone()
+        bad_hash[ek_at + ek_len] = bad_hash[ek_at + ek_len] ^ 0x80
+        assert decapsulate_error(set, bad_hash, sent.ciphertext) == .Some(.BadDecapsKey)
+    }
+}
+
+test "the checks can be called on their own" {
+    for set in ALL_SETS {
+        let keys = keygen_from_seed(set, test_seed(9))
+        check_encaps_key(set, keys.encaps_key)?
+        check_decaps_key(set, keys.decaps_key)?
+    }
+}
+
+test "inputs are left untouched" {
+    let seed = test_seed(10)
+    let keys = keygen_from_seed(.Mlkem768, seed)
+    let ek_before = sha3_hex(keys.encaps_key)
+    let dk_before = sha3_hex(keys.decaps_key)
+    let m: [u8; 32] = [3u8; 32]
+    let sent = encapsulate_deterministic(.Mlkem768, keys.encaps_key, m)?
+    let ct_before = sha3_hex(sent.ciphertext)
+    let _ = decapsulate(.Mlkem768, keys.decaps_key, sent.ciphertext)?
+    assert seed == test_seed(10)
+    assert m == [3u8; 32]
+    assert sha3_hex(keys.encaps_key) == ek_before
+    assert sha3_hex(keys.decaps_key) == dk_before
+    assert sha3_hex(sent.ciphertext) == ct_before
+}
+
+test "a call allocates only the vectors it returns" {
+    for set in ALL_SETS {
+        let keys = keygen_within_budget(set, test_seed(11))
+        let sent = encapsulate_within_budget(set, keys.encaps_key, [4u8; 32])?
+        assert decapsulate_within_budget(set, keys.decaps_key, sent.ciphertext)? == sent.shared_secret
+    }
+}

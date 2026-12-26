@@ -1,0 +1,156 @@
+/// Tests for the number-theoretic transform and polynomial arithmetic.
+namespace mlkem
+
+/// A polynomial with coefficients spread over `0..q`, different per `stream`.
+priv fn random_poly(stream: u64) -> [u16; 256] {
+    let random = std.rand.stream_bytes(stream, 512)
+    let f = POLY_ZERO
+    for i in 0..N { f[i] = fq_reduce(random[2 * i].to_u64() | (random[2 * i + 1].to_u64() << 8)) }
+    f
+}
+
+/// SHA3-256 of a polynomial in its 12-bit encoding, as `tools/vectors.py` prints it.
+priv fn poly_hash(f: [u16; 256]) -> str {
+    let encoded: [u8; 384] = [0u8; 384]
+    byte_encode(12, f, mut encoded)
+    std.enc.hex_str(std.crypto.sha3_256(encoded))
+}
+
+/// `base^exponent mod q`, by repeated multiplication.
+priv fn power_mod_q(base: u16, exponent: u64) -> u16 {
+    let result: u16 = 1
+    for _ in 0..exponent { result = fq_mul(result, base) }
+    result
+}
+
+/// The seven bits of `i`, reversed.
+priv fn bit_reverse_7(i: u64) -> u64 {
+    let reversed: u64 = 0
+    for bit in 0..7 { reversed |= ((i >> bit) & 1) << (6 - bit) }
+    reversed
+}
+
+/// The product of `f` and `g` modulo `X^256 + 1`, one term at a time.
+priv fn multiply_schoolbook(f: [u16; 256], g: [u16; 256]) -> [u16; 256] {
+    let h = POLY_ZERO
+    for i in 0..N {
+        for j in 0..N {
+            let term = fq_mul(f[i], g[j])
+            // X^256 = -1, so powers past 255 wrap around with the sign flipped.
+            if i + j < N { h[i + j] = fq_add(h[i + j], term) } else { h[i + j - N] = fq_sub(h[i + j - N], term) }
+        }
+    }
+    h
+}
+
+test "the tables hold the powers of 17 the standard asks for" {
+    assert power_mod_q(17, 128) == Q.to_u16() - 1 // 17 is a 256th root of unity
+    for i in 0..128 {
+        assert ZETAS[i] == power_mod_q(17, bit_reverse_7(i))
+        assert GAMMAS[i] == power_mod_q(17, 2 * bit_reverse_7(i) + 1)
+    }
+    assert fq_mul(INVERSE_OF_128, 128) == 1
+}
+
+test "the transform matches the reference on a fixed input" {
+    let sigma = bytes32_of("f44334e62a6ed36f8f6985b6d5090ac2671b2faa658ae3d697f99c92d72bfa69")
+    let rho = bytes32_of("d299db5e46ed35dcf81d006d0c692f28094d486bda40a6006b80e5a9b363dd50")
+    let f_hat = sample_noise(3, sigma, 5)
+    ntt(mut f_hat)
+    assert poly_hash(f_hat) == "544e8714d76d23aa26030f34fb8c972e67eb0e3c824a889f5a9c063210a507ea"
+
+    let a_hat = sample_ntt(rho, 1, 2)
+    assert poly_hash(multiply_ntts(a_hat, f_hat)) == "f0e9db87959814ec310ad059a783a2dc4ac2600ffd636c86e676658135bcb48a"
+    ntt_inverse(mut a_hat)
+    assert poly_hash(a_hat) == "16d103585bab53988cf455315cbd880d88ebadda2ccca5279ae3c1c02ba8c419"
+}
+
+test "the inverse transform undoes the transform" (seed: u64) {
+    let f = random_poly(seed)
+    let g = f
+    ntt(mut g)
+    assert g != f
+    ntt_inverse(mut g)
+    assert g == f
+
+    ntt_inverse(mut g)
+    ntt(mut g)
+    assert g == f
+}
+
+test "the transform of a constant repeats it in every pair" {
+    // A constant c is c + 0 * X modulo every X^2 - gamma.
+    let f = POLY_ZERO
+    f[0] = 1234
+    ntt(mut f)
+    for i in 0..128 {
+        assert f[2 * i] == 1234
+        assert f[2 * i + 1] == 0
+    }
+    let zero = POLY_ZERO
+    ntt(mut zero)
+    assert zero == POLY_ZERO
+}
+
+test "multiplying in NTT form is multiplying polynomials modulo X^256 + 1" (seed: u64) {
+    let f = random_poly(2 * seed)
+    let g = random_poly(2 * seed + 1)
+    let f_hat = f
+    let g_hat = g
+    ntt(mut f_hat)
+    ntt(mut g_hat)
+    let product = multiply_ntts(f_hat, g_hat)
+    ntt_inverse(mut product)
+    assert product == multiply_schoolbook(f, g)
+}
+
+test "X times X^255 is minus one" {
+    let x = POLY_ZERO
+    x[1] = 1
+    let x_255 = POLY_ZERO
+    x_255[255] = 1
+    ntt(mut x)
+    ntt(mut x_255)
+    let product = multiply_ntts(x, x_255)
+    ntt_inverse(mut product)
+    let minus_one = POLY_ZERO
+    minus_one[0] = Q.to_u16() - 1
+    assert product == minus_one
+}
+
+test "the transform is linear" (seed: u64) {
+    let f = random_poly(2 * seed + 50)
+    let g = random_poly(2 * seed + 51)
+    let sum = f
+    poly_add(mut sum, g)
+    ntt(mut sum)
+    ntt(mut f)
+    ntt(mut g)
+    poly_add(mut f, g)
+    assert sum == f
+}
+
+test "adding and subtracting undo each other and stay below q" (seed: u64) {
+    let f = random_poly(2 * seed + 80)
+    let g = random_poly(2 * seed + 81)
+    let h = f
+    poly_add(mut h, g)
+    for i in 0..N { assert h[i].to_u64() < Q }
+    poly_sub(mut h, g)
+    assert h == f
+    poly_sub(mut h, f)
+    assert h == POLY_ZERO
+}
+
+test "the largest coefficients stay in range through every operation" {
+    let top: [u16; 256] = [3328u16; 256]
+    let f = top
+    ntt(mut f)
+    for i in 0..N { assert f[i].to_u64() < Q }
+    let g = multiply_ntts(top, top)
+    for i in 0..N { assert g[i].to_u64() < Q }
+    ntt_inverse(mut g)
+    for i in 0..N { assert g[i].to_u64() < Q }
+    ntt_inverse(mut f)
+    assert f == top
+}

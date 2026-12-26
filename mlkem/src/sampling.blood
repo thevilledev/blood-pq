@@ -1,0 +1,75 @@
+/// Deriving polynomials from seeds (FIPS 203 §4.2.2).
+namespace mlkem
+
+/// Bytes SHAKE128 produces per block.
+priv const SHAKE128_BLOCK: u64 = 168
+
+/// Algorithm 7, SampleNTT: a uniformly random polynomial in NTT form, derived
+/// from the public seed `rho` and two index bytes.
+///
+/// Reads the stream three bytes at a time as two 12-bit numbers and keeps the
+/// ones below q. How many it throws away depends only on public data.
+priv fn sample_ntt(rho: [u8], first: u8, second: u8) -> [u16; 256] requires rho.len == 32 {
+    let seed: [u8; 34] = [0u8; 34]
+    copy_bytes(mut seed[0..32], rho)
+    seed[32] = first
+    seed[33] = second
+    let xof = std.crypto.Shake128.new()
+    xof.update(seed)
+
+    let a_hat = POLY_ZERO
+    let found: u64 = 0
+    let block: [u8; 168] = [0u8; 168]
+    while found < N {
+        xof.squeeze(mut block)
+        for triple in 0..SHAKE128_BLOCK / 3 {
+            let c0 = block[3 * triple].to_u64()
+            let c1 = block[3 * triple + 1].to_u64()
+            let c2 = block[3 * triple + 2].to_u64()
+            let d1 = c0 | ((c1 & 0x0f) << 8)
+            let d2 = (c1 >> 4) | (c2 << 4)
+            if d1 < Q && found < N {
+                a_hat[found] = d1.to_u16()
+                found += 1
+            }
+            if d2 < Q && found < N {
+                a_hat[found] = d2.to_u16()
+                found += 1
+            }
+        }
+    }
+    a_hat
+}
+
+/// Algorithm 8, SamplePolyCBD: a polynomial with small coefficients. Each one
+/// is the number of ones in `eta` bits minus the number in the next `eta`
+/// bits, so it lies in `-eta..=eta`. `data` must be `64 * eta` bytes.
+priv fn sample_poly_cbd(eta: u64, data: [u8]) -> [u16; 256] requires data.len == 64 * eta {
+    let f = POLY_ZERO
+    for i in 0..N {
+        let x: u64 = 0
+        let y: u64 = 0
+        for j in 0..eta {
+            x += bit_at(data, 2 * i * eta + j)
+            y += bit_at(data, 2 * i * eta + eta + j)
+        }
+        f[i] = fq_sub(x.to_u16(), y.to_u16())
+    }
+    f
+}
+
+priv fn bit_at(data: [u8], index: u64) -> u64 { (data[index / 8].to_u64() >> (index % 8)) & 1 }
+
+/// One secret small polynomial: `SamplePolyCBD_eta(PRF_eta(seed, counter))`,
+/// where PRF is SHAKE256 over the 32-byte seed followed by the counter byte.
+priv fn sample_noise(eta: u64, seed: [u8], counter: u8) -> [u16; 256] requires seed.len == 32 {
+    let input: [u8; 33] = [0u8; 33]
+    copy_bytes(mut input[0..32], seed)
+    input[32] = counter
+    let stream: [u8; 192] = [0u8; 192] // room for the widest case, eta = 3
+    std.crypto.shake256_into(input, mut stream[0..64 * eta])
+    let f = sample_poly_cbd(eta, stream[0..64 * eta])
+    std.mem.volatile_zero_slice(mut input)
+    std.mem.volatile_zero_slice(mut stream)
+    f
+}

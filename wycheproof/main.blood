@@ -1,0 +1,111 @@
+/// Runs the Wycheproof test vectors (github.com/C2SP/wycheproof) against the
+/// `mlkem` and `xwing` packages.
+///
+///     blood run wycheproof.main -- path/to/wycheproof/testvectors_v1
+///
+/// Wycheproof has vectors for ML-KEM and for X25519, and none for X-Wing. So
+/// the ML-KEM files run against `mlkem`, and the X25519 file runs against the
+/// X25519 function X-Wing is built on and then through X-Wing itself, with
+/// each vector's point placed in an encapsulation key and in a ciphertext.
+///
+/// Exits 0 if every vector gives the answer it should, 1 if any does not, and
+/// 2 if a file could not be read.
+namespace wycheproof
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.write_out("usage: blood run wycheproof.main -- path/to/wycheproof/testvectors_v1\n")?
+            return 2
+        }
+        run(args[0])?
+    } catch {
+        std.sys.IoError { .. } => 2,
+    }
+}
+
+/// Runs every file and prints one line for each. Returns the exit code.
+fn run(folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let all_passed = true
+    let unreadable = false
+    let total = 0u64
+    let runs = 0u64
+
+    for set in [mlkem.ParamSet.Mlkem512, .Mlkem768, .Mlkem1024] {
+        for kind in [Kind.KeyGen, .Encaps, .Decaps, .DecapsFromKey] {
+            let name = "mlkem_${set_word(set)}_${kind.file_suffix()}.json"
+            match run_file("$folder/$name", kind, set)? {
+                .Some(tally) => {
+                    report(name, tally)?
+                    total = total + tally.passed + tally.failed.len()
+                    runs = runs + 1
+                    if tally.failed.len() > 0 { all_passed = false }
+                }
+                .None => { unreadable = true }
+            }
+        }
+    }
+    for kind in [Kind.X25519, .XWingKey, .XWingCiphertext] {
+        let name = "x25519_test.json"
+        match run_file("$folder/$name", kind, .Mlkem768)? {
+            .Some(tally) => {
+                report("$name ${kind.file_suffix()}", tally)?
+                total = total + tally.passed + tally.failed.len()
+                runs = runs + 1
+                if tally.failed.len() > 0 { all_passed = false }
+            }
+            .None => { unreadable = true }
+        }
+    }
+
+    if unreadable { return 2 }
+    let verdict = if all_passed { "all passed" } else { "FAILURES" }
+    std.sys.Stdio.write_out("$total vectors checked in $runs runs: $verdict\n")?
+    if all_passed { 0 } else { 1 }
+}
+
+/// Reads and runs one file. Prints why and returns `.None` if it cannot.
+fn run_file(path: str, kind: Kind, set: mlkem.ParamSet) -> Option<Tally>
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        _ => {
+            std.sys.Stdio.write_out("cannot read $path\n")?
+            return .None
+        }
+    }
+    let doc = try { std.json.Value.parse_bytes(bytes)? } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.write_out("$path is not JSON\n")?
+            return .None
+        }
+    }
+    try { .Some(run_vectors(doc, kind, set)?) } catch {
+        Unreadable.Shape { what } => {
+            std.sys.Stdio.write_out("$path is not the Wycheproof file expected: $what\n")?
+            .None
+        }
+    }
+}
+
+/// The number each ML-KEM file name carries.
+fn set_word(set: mlkem.ParamSet) -> str {
+    match set { .Mlkem512 => "512", .Mlkem768 => "768", .Mlkem1024 => "1024" }
+}
+
+fn report(name: str, tally: Tally) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if tally.failed.len() == 0 {
+        std.sys.Stdio.write_out("ok    $name: ${tally.passed} passed\n")?
+        return
+    }
+    // The first few are enough to start looking.
+    let ids = ""
+    let shown = 0u64
+    for id in tally.failed {
+        if shown == 12 { break }
+        ids = "$ids $id"
+        shown = shown + 1
+    }
+    let more = if tally.failed.len() > shown { " and ${tally.failed.len() - shown} more" } else { "" }
+    std.sys.Stdio.write_out("FAIL  $name: ${tally.passed} passed, ${tally.failed.len()} failed: tcId$ids$more\n")?
+}
