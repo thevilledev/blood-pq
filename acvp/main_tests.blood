@@ -35,3 +35,32 @@ test "ACVP ML-KEM encapDecap keyCheck catches wrong expected booleans" {
     assert tally.passed == 1
     assert tally.failed.len() == 1 && tally.failed[0] == 11
 }
+
+test "ACVP ML-DSA keyGen and sigVer report passes, failures and skips" {
+    let seed_bytes: [u8; 32] = [9u8; 32]
+    let kp = mldsa.keygen_from_seed(.Mldsa87, seed_bytes)
+    let sk = mldsa.expand_seed(.Mldsa87, seed_bytes)
+    let seed = std.enc.hex_str(seed_bytes)
+    let pk = std.enc.hex_str(kp.public_key)
+    let sk_hex = std.enc.hex_str(sk)
+
+    let kg_prompt = std.json.Value.parse(
+        "{\"testGroups\":[{\"tgId\":1,\"parameterSet\":\"ML-DSA-87\",\"tests\":[{\"tcId\":1,\"seed\":\"$seed\"},{\"tcId\":2,\"seed\":\"$seed\"}]}]}"
+    )?
+    let kg_expected = std.json.Value.parse(
+        "{\"testGroups\":[{\"tgId\":1,\"tests\":[{\"tcId\":1,\"pk\":\"$pk\",\"sk\":\"$sk_hex\"},{\"tcId\":2,\"pk\":\"$pk\",\"sk\":\"00\"}]}]}"
+    )?
+    let kg_tally = run_acvp(kg_prompt, kg_expected, .MldsaKeyGen)?
+    assert kg_tally.passed == 1 && kg_tally.failed.len() == 1 && kg_tally.failed[0] == 2
+
+    let sig = mldsa.sign_deterministic_unsafe_no_hedge(.Mldsa87, seed_bytes, [0x61u8], [])?
+    let sig_hex = std.enc.hex_str(sig)
+    let sv_prompt = std.json.Value.parse(
+        "{\"testGroups\":[{\"tgId\":1,\"parameterSet\":\"ML-DSA-87\",\"signatureInterface\":\"external\",\"preHash\":\"pure\",\"tests\":[{\"tcId\":1,\"pk\":\"$pk\",\"message\":\"61\",\"context\":\"\",\"signature\":\"$sig_hex\"},{\"tcId\":2,\"pk\":\"$pk\",\"message\":\"62\",\"context\":\"\",\"signature\":\"$sig_hex\"}]},{\"tgId\":2,\"parameterSet\":\"ML-DSA-87\",\"signatureInterface\":\"external\",\"preHash\":\"preHash\",\"tests\":[{\"tcId\":3,\"pk\":\"$pk\",\"message\":\"61\",\"context\":\"\",\"signature\":\"$sig_hex\"}]}]}"
+    )?
+    let sv_expected = std.json.Value.parse(
+        "{\"testGroups\":[{\"tgId\":1,\"tests\":[{\"tcId\":1,\"testPassed\":true},{\"tcId\":2,\"testPassed\":true}]},{\"tgId\":2,\"tests\":[{\"tcId\":3,\"testPassed\":true}]}]}"
+    )?
+    let sv_tally = run_acvp(sv_prompt, sv_expected, .MldsaSigVer)?
+    assert sv_tally.passed == 1 && sv_tally.failed.len() == 1 && sv_tally.failed[0] == 2 && sv_tally.skipped == 1
+}

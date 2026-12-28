@@ -1,0 +1,11 @@
+// ML-DSA (FIPS 204) for Blood.
+//
+// `caps: [.Random]` because `keygen` and `sign` draw random bytes from the
+// system. Nothing else in the package touches the host. A project that depends
+// on it grants the same on its `Dep`, which `--caps Random` writes.
+Package {
+    name: "mldsa"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Random]
+}

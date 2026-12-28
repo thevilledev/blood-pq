@@ -96,3 +96,24 @@ test "a file of the wrong shape is refused, not passed" {
     } catch { Unreadable.Shape { .. } => true, _ => ? }
     assert unreadable
 }
+
+test "ML-DSA Wycheproof runner reports wrong answers and skips internal mu vectors" {
+    let seed_bytes: [u8; 32] = [0x33u8; 32]
+    let kp = mldsa.keygen_from_seed(.Mldsa87, seed_bytes)
+    let sig = mldsa.sign_deterministic_unsafe_no_hedge(.Mldsa87, seed_bytes, [0x41u8], [])?
+    let seed = std.enc.hex_str(seed_bytes)
+    let pk = std.enc.hex_str(kp.public_key)
+    let sig_hex = std.enc.hex_str(sig)
+
+    let sign_doc = std.json.Value.parse(
+        "{\"testGroups\":[{\"privateSeed\":\"$seed\",\"tests\":[{\"tcId\":1,\"result\":\"valid\",\"msg\":\"41\",\"sig\":\"$sig_hex\"},{\"tcId\":2,\"result\":\"valid\",\"msg\":\"42\",\"sig\":\"$sig_hex\"},{\"tcId\":3,\"result\":\"valid\",\"mu\":\"00\",\"sig\":\"$sig_hex\"}]}]}"
+    )?
+    let st = run_mldsa_vectors(sign_doc, .SignSeed, .Mldsa87)?
+    assert st.passed == 1 && st.failed.len() == 1 && st.failed[0] == 2 && st.skipped == 1
+
+    let ver_doc = std.json.Value.parse(
+        "{\"testGroups\":[{\"publicKey\":\"$pk\",\"tests\":[{\"tcId\":1,\"result\":\"valid\",\"msg\":\"41\",\"sig\":\"$sig_hex\"},{\"tcId\":2,\"result\":\"invalid\",\"msg\":\"41\",\"sig\":\"$sig_hex\"}]}]}"
+    )?
+    let vt = run_mldsa_vectors(ver_doc, .Verify, .Mldsa87)?
+    assert vt.passed == 1 && vt.failed.len() == 1 && vt.failed[0] == 2
+}

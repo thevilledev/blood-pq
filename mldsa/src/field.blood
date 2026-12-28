@@ -1,0 +1,92 @@
+/// Arithmetic on integers modulo q = 8380417 = 2^23 - 2^13 + 1, the field
+/// ML-DSA works in (FIPS 204 §2.3, §4).
+///
+/// A field element is a `u32` in `0..q`. Every function here takes elements in
+/// that range and returns elements in that range.
+///
+/// Nothing here uses `/` or `%`, or chooses a branch from a value, because
+/// polynomial coefficients are often secret.
+namespace mldsa
+
+priv const Q: u64 = 8380417
+priv const Q32: u32 = 8380417
+
+/// `(q - 1) / 2`, the largest positive centered representative mod+- q.
+priv const HALF_Q: u64 = 4190208
+
+/// `2^23 - q = 2^13 - 1 = 8191`, used for branchless Solinas reduction.
+priv const Q_SHIFT_REM: u64 = 8191
+priv const MASK_23: u64 = 0x7fffff
+
+/// Constant-time `x mod q` for any `x < 2^46` (which covers all `a * b` with
+/// `a, b < q`, since `(q - 1)^2 < 2^46`).
+///
+/// Uses `2^23 == 8191 (mod q)` three times to land strictly below `2 * q`,
+/// followed by one masked subtraction of `q`.
+@overflow(wrap)
+priv fn fq_reduce(x: u64) -> u32 {
+    let t1 = (x & MASK_23) + (x >> 23) * Q_SHIFT_REM
+    let t2 = (t1 & MASK_23) + (t1 >> 23) * Q_SHIFT_REM
+    let t3 = (t2 & MASK_23) + (t2 >> 23) * Q_SHIFT_REM
+    let lowered = t3 - Q
+    let was_below = std.crypto.ct_mask_u64(lowered >> 63)
+    (lowered + (Q & was_below)).to_u32()
+}
+
+/// Constant-time `(a + b) mod q` for `a, b < q`.
+@overflow(wrap)
+priv fn fq_add(a: u32, b: u32) -> u32 {
+    let sum = a.to_u64() + b.to_u64()
+    let lowered = sum - Q
+    let was_below = std.crypto.ct_mask_u64(lowered >> 63)
+    (lowered + (Q & was_below)).to_u32()
+}
+
+/// Constant-time `(a - b) mod q` for `a, b < q`.
+@overflow(wrap)
+priv fn fq_sub(a: u32, b: u32) -> u32 {
+    let diff = a.to_u64() - b.to_u64()
+    let borrowed = std.crypto.ct_mask_u64(diff >> 63)
+    (diff + (Q & borrowed)).to_u32()
+}
+
+/// Constant-time `(a * b) mod q` for `a, b < q`.
+priv fn fq_mul(a: u32, b: u32) -> u32 {
+    fq_reduce(a.to_u64() * b.to_u64())
+}
+
+/// Constant-time `|r mod+- q|` (FIPS 204 §2.3) for `r < q`.
+///
+/// Values `<= (q - 1) / 2` keep `r`; values `> (q - 1) / 2` represent `r - q`
+/// and have magnitude `q - r`.
+@overflow(wrap)
+priv fn fq_abs_centered(r: u32) -> u32 {
+    let r64 = r.to_u64()
+    let gt_half = std.crypto.ct_mask_u64((HALF_Q - r64) >> 63)
+    std.crypto.ct_pick_u64(gt_half, Q - r64, r64).to_u32()
+}
+
+/// Constant-time `|x|` for signed `i32` with `|x| < q`.
+@overflow(wrap)
+priv fn ct_abs_i32(x: i32) -> u32 {
+    let x64 = x.to_i64()
+    let neg = std.crypto.ct_mask_u64(x64.to_u64() >> 63)
+    let pos = (0i64 - x64).to_u64()
+    std.crypto.ct_pick_u64(neg, pos, x64.to_u64()).to_u32()
+}
+
+/// Returns `1` if `a >= bound`, `0` otherwise, in constant time for `a, bound < 2^63`.
+@overflow(wrap)
+priv fn ct_ge_u64(a: u64, bound: u64) -> u64 {
+    let lt = (a - bound) >> 63
+    1 - lt
+}
+
+/// Converts a small signed value `x` with `-q < x < q` into `[0, q)` in
+/// constant time.
+@overflow(wrap)
+priv fn fq_from_i32(x: i32) -> u32 {
+    let x64 = x.to_i64().to_u64()
+    let neg = std.crypto.ct_mask_u64(x64 >> 63)
+    (x64 + (Q & neg)).to_u32()
+}

@@ -1,0 +1,38 @@
+namespace mldsa
+
+test "sk_encode and sk_decode round-trip and reject out-of-range s1/s2" {
+    for set in [ParamSet.Mldsa44, .Mldsa65, .Mldsa87] {
+        let p = params_of(set)
+        let sk = expand_seed(set, [0x42u8; 32])
+        assert sk.len() == set.secret_key_len()
+        let decoded = sk_decode(p, sk)?
+        wipe_decoded_sk(mut decoded)
+
+        // Corrupt first s1 byte so first coefficient exceeds 2 * eta
+        let bad_sk = sk.clone()
+        bad_sk[128] = 0xffu8
+        let failed = try {
+            let d = sk_decode(p, bad_sk)?
+            wipe_decoded_sk(mut d)
+            false
+        } catch {
+            Error.BadSecretKey => true,
+            Error.BadPublicKey | Error.BadSignature | Error.BadContext => false,
+        }
+        assert failed
+    }
+}
+
+test "parameter set sizes match FIPS 204 Table 2" {
+    assert ParamSet.Mldsa44.public_key_len() == 1312
+    assert ParamSet.Mldsa44.secret_key_len() == 2560
+    assert ParamSet.Mldsa44.signature_len() == 2420
+
+    assert ParamSet.Mldsa65.public_key_len() == 1952
+    assert ParamSet.Mldsa65.secret_key_len() == 4032
+    assert ParamSet.Mldsa65.signature_len() == 3309
+
+    assert ParamSet.Mldsa87.public_key_len() == 2592
+    assert ParamSet.Mldsa87.secret_key_len() == 4896
+    assert ParamSet.Mldsa87.signature_len() == 4627
+}

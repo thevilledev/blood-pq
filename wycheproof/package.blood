@@ -11,6 +11,7 @@ Package {
     caps: [.Env, .Fs, .Stdio, .Random]
     deps: [
         Dep { name: "mlkem", caps: [.Random] }
+        Dep { name: "mldsa", caps: [.Random] }
         Dep { name: "xwing", caps: [.Random] }
     ]
 }

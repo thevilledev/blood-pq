@@ -1,0 +1,112 @@
+namespace mldsa
+
+fn expect_verify_error(
+    set: ParamSet,
+    pk: [u8],
+    msg: [u8],
+    sig: [u8],
+    ctx: [u8],
+    want: Error,
+) -> bool {
+    try {
+        verify(set, pk, msg, sig, ctx)?
+        false
+    } catch {
+        Error.BadPublicKey => want == .BadPublicKey,
+        Error.BadSecretKey => want == .BadSecretKey,
+        Error.BadSignature => want == .BadSignature,
+        Error.BadContext => want == .BadContext,
+    }
+}
+
+test "keygen, sign (hedged and deterministic) and verify round-trip for all parameter sets" {
+    for set in [ParamSet.Mldsa44, .Mldsa65, .Mldsa87] {
+        let kp = keygen_from_seed(set, [0x11u8; 32])
+        check_public_key(set, kp.public_key)?
+
+        let msg = std.bytes.of_str("hello post-quantum world")
+        let ctx = std.bytes.of_str("COMPSIG-MLDSA87-ECDSA-P384-SHA512")
+
+        // Deterministic signing is reproducible and verifies
+        let sig1 = sign_deterministic_unsafe_no_hedge(set, kp.seed, msg, ctx)?
+        let sig2 = sign_deterministic_unsafe_no_hedge(set, kp.seed, msg, ctx)?
+        assert sig1 == sig2
+        verify(set, kp.public_key, msg, sig1, ctx)?
+
+        // Hedged signing with different rnd produces different valid signatures
+        let sig_h1 = sign_with_randomness(set, kp.seed, msg, ctx, [0x22u8; 32])?
+        let sig_h2 = sign_with_randomness(set, kp.seed, msg, ctx, [0x33u8; 32])?
+        assert sig_h1 != sig_h2
+        verify(set, kp.public_key, msg, sig_h1, ctx)?
+        verify(set, kp.public_key, msg, sig_h2, ctx)?
+    }
+}
+
+test "changed bits in message, context, public key or signature are rejected" (seed: u64) {
+    let key_seed: [u8; 32] = [seed.to_u8(); 32]
+    let kp = keygen_from_seed(.Mldsa87, key_seed)
+    let msg = std.bytes.of_str("test message for bit flip checks")
+    let ctx = std.bytes.of_str("ctx")
+    let sig = sign_deterministic_unsafe_no_hedge(.Mldsa87, kp.seed, msg, ctx)?
+    verify(.Mldsa87, kp.public_key, msg, sig, ctx)?
+
+    // Flip bit in message
+    let bad_msg = msg.clone()
+    bad_msg[0] ^= 0x01u8
+    assert expect_verify_error(.Mldsa87, kp.public_key, bad_msg, sig, ctx, .BadSignature)
+
+    // Flip bit in context
+    let bad_ctx = ctx.clone()
+    bad_ctx[0] ^= 0x80u8
+    assert expect_verify_error(.Mldsa87, kp.public_key, msg, sig, bad_ctx, .BadSignature)
+
+    // Flip bit in public key
+    let bad_pk = kp.public_key.clone()
+    bad_pk[32] ^= 0x01u8
+    assert expect_verify_error(.Mldsa87, bad_pk, msg, sig, ctx, .BadSignature)
+
+    // Flip bits across c_tilde, z, and hint regions of signature
+    for idx in [0u64, 63, 64, 2000, sig.len() - 1] {
+        let bad_sig = sig.clone()
+        bad_sig[idx] ^= 0x01u8
+        assert expect_verify_error(.Mldsa87, kp.public_key, msg, bad_sig, ctx, .BadSignature)
+    }
+}
+
+test "verify rejects wrong lengths, oversized context, out-of-range z and bad hints" {
+    let kp = keygen_from_seed(.Mldsa87, [0x55u8; 32])
+    let msg = std.bytes.of_str("bounds")
+    let sig = sign_deterministic_unsafe_no_hedge(.Mldsa87, kp.seed, msg, [])?
+
+    // Context > 255 bytes refused by both sign and verify
+    let big_ctx: Vec<u8> = Vec.filled(256, 0x41u8)
+    let sign_bad_ctx = try {
+        let _ = sign_deterministic_unsafe_no_hedge(.Mldsa87, kp.seed, msg, big_ctx)?
+        false
+    } catch {
+        Error.BadContext => true,
+        Error.BadPublicKey | Error.BadSecretKey | Error.BadSignature => false,
+    }
+    assert sign_bad_ctx
+    assert expect_verify_error(.Mldsa87, kp.public_key, msg, sig, big_ctx, .BadContext)
+
+    // Wrong public key length
+    let short_pk = kp.public_key.slice(0, kp.public_key.len() - 1)
+    assert expect_verify_error(.Mldsa87, short_pk, msg, sig, [], .BadPublicKey)
+
+    // Wrong signature length
+    let short_sig = sig.slice(0, sig.len() - 1)
+    assert expect_verify_error(.Mldsa87, kp.public_key, msg, short_sig, [], .BadSignature)
+
+    // Out-of-range z: raw unpacked value 0 gives z = gamma1 >= gamma1 - beta
+    let bad_z_sig = sig.clone()
+    bad_z_sig[64] = 0u8
+    bad_z_sig[65] = 0u8
+    bad_z_sig[66] &= 0xf0u8
+    assert expect_verify_error(.Mldsa87, kp.public_key, msg, bad_z_sig, [], .BadSignature)
+
+    // Hint counter > omega (75)
+    let bad_hint_sig = sig.clone()
+    bad_hint_sig[sig.len() - 1] = 76u8
+    assert expect_verify_error(.Mldsa87, kp.public_key, msg, bad_hint_sig, [], .BadSignature)
+}

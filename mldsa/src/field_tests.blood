@@ -1,0 +1,52 @@
+namespace mldsa
+
+@overflow(wrap)
+fn test_lcg(s: u64) -> u64 { s * 6364136223846793005 + 1442695040888963407 }
+
+test "fq_reduce agrees with modulo q on boundary and random 46-bit values" (seed: u64) {
+    let edges: [u64; 10] = [
+        0, 1, Q - 1, Q, Q + 1, 2 * Q - 1, 2 * Q,
+        (1u64 << 23) - 1, 1u64 << 23, (Q - 1) * (Q - 1),
+    ]
+    for x in edges {
+        assert fq_reduce(x).to_u64() == x % Q
+    }
+    let state = seed + 0x9e3779b97f4a7c15
+    for _ in 0..2000 {
+        state = test_lcg(state)
+        let x = state & ((1u64 << 46) - 1)
+        assert fq_reduce(x).to_u64() == x % Q
+    }
+}
+
+test "fq_add, fq_sub and fq_mul agree with plain modular arithmetic" (seed: u64) {
+    let max_el = Q32 - 1
+    assert fq_add(max_el, max_el).to_u64() == (2 * (Q - 1)) % Q
+    assert fq_sub(0u32, max_el) == 1u32
+    assert fq_mul(max_el, max_el) == 1u32
+
+    let state = seed + 1
+    for _ in 0..1000 {
+        state = test_lcg(state)
+        let a = (state % Q).to_u32()
+        state = test_lcg(state)
+        let b = (state % Q).to_u32()
+        assert fq_add(a, b).to_u64() == (a.to_u64() + b.to_u64()) % Q
+        assert fq_sub(a, b).to_u64() == (a.to_u64() + Q - b.to_u64()) % Q
+        assert fq_mul(a, b).to_u64() == (a.to_u64() * b.to_u64()) % Q
+        assert fq_sub(fq_add(a, b), b) == a
+    }
+}
+
+test "fq_abs_centered and ct_abs_i32 match centered representatives" {
+    assert fq_abs_centered(0u32) == 0u32
+    assert fq_abs_centered(1u32) == 1u32
+    assert fq_abs_centered(HALF_Q.to_u32()) == HALF_Q.to_u32()
+    assert fq_abs_centered((HALF_Q + 1).to_u32()) == HALF_Q.to_u32()
+    assert fq_abs_centered(Q32 - 1) == 1u32
+
+    assert ct_abs_i32(0i32) == 0u32
+    assert ct_abs_i32(12345i32) == 12345u32
+    assert ct_abs_i32(-12345i32) == 12345u32
+    assert ct_abs_i32(-4190208i32) == 4190208u32
+}

@@ -1,0 +1,99 @@
+namespace mldsa
+
+/// Reference FIPS 204 Algorithm 35 using `/` and `%`.
+fn ref_power2round(r: u32) -> (u32, i32) {
+    let r_mod = r % 8192
+    let r0: i32 = if r_mod > 4096 { r_mod.to_i32() - 8192 } else { r_mod.to_i32() }
+    let r1 = ((r.to_i32() - r0) / 8192).to_u32()
+    (r1, r0)
+}
+
+/// Reference FIPS 204 Algorithm 36 using `/` and `%`.
+fn ref_decompose(r: u32, gamma2: u64) -> (u32, i32) {
+    let alpha = 2 * gamma2
+    let r_mod = r.to_u64() % alpha
+    let r0: i32 = if r_mod > gamma2 { (r_mod.to_i64() - alpha.to_i64()).to_i32() } else { r_mod.to_i32() }
+    let diff = r.to_i64() - r0.to_i64()
+    if diff == (Q - 1).to_i64() {
+        (0u32, r0 - 1)
+    } else {
+        ((diff.to_u64() / alpha).to_u32(), r0)
+    }
+}
+
+/// Reference FIPS 204 Algorithm 40 using `%`.
+fn ref_use_hint(h: u8, r: u32, gamma2: u64) -> u32 {
+    let m: u64 = (Q - 1) / (2 * gamma2)
+    let (r1, r0) = ref_decompose(r, gamma2)
+    if h == 0u8 { return r1 }
+    if r0 > 0i32 {
+        ((r1.to_u64() + 1) % m).to_u32()
+    } else {
+        ((r1.to_u64() + m - 1) % m).to_u32()
+    }
+}
+
+test "power2round matches reference on boundaries and across 0..q" {
+    let edges: [u32; 10] = [0, 1, 4095, 4096, 4097, 8191, 8192, Q32 - 4096, Q32 - 2, Q32 - 1]
+    for r in edges {
+        let (r1, r0) = power2round(r)
+        let (e1, e0) = ref_power2round(r)
+        assert r1 == e1 && r0 == e0
+        assert r0 > -4096 && r0 <= 4096
+        let reconstructed = (r1.to_i64() * 8192 + Q.to_i64() + r0.to_i64()).to_u64() % Q
+        assert reconstructed == r.to_u64()
+    }
+    // Step across the entire field
+    let r: u32 = 0
+    while r < Q32 {
+        let (r1, r0) = power2round(r)
+        let (e1, e0) = ref_power2round(r)
+        assert r1 == e1 && r0 == e0
+        r += 97
+    }
+}
+
+test "decompose and use_hint match reference for both gamma2 values on all boundaries" {
+    for gamma2 in [95232u64, 261888u64] {
+        let alpha = 2 * gamma2
+        let edges: [u32; 12] = [
+            0, 1,
+            (gamma2 - 1).to_u32(), gamma2.to_u32(), (gamma2 + 1).to_u32(),
+            (alpha - 1).to_u32(), alpha.to_u32(), (alpha + 1).to_u32(),
+            (Q - 1 - gamma2).to_u32(), (Q - gamma2).to_u32(),
+            Q32 - 2, Q32 - 1,
+        ]
+        for r in edges {
+            let (r1, r0) = decompose(r, gamma2)
+            let (e1, e0) = ref_decompose(r, gamma2)
+            assert r1 == e1 && r0 == e0
+            assert use_hint(0u8, r, gamma2) == ref_use_hint(0u8, r, gamma2)
+            assert use_hint(1u8, r, gamma2) == ref_use_hint(1u8, r, gamma2)
+        }
+        let r: u32 = 0
+        while r < Q32 {
+            let (r1, r0) = decompose(r, gamma2)
+            let (e1, e0) = ref_decompose(r, gamma2)
+            assert r1 == e1 && r0 == e0
+            assert use_hint(1u8, r, gamma2) == ref_use_hint(1u8, r, gamma2)
+            r += 211
+        }
+    }
+}
+
+test "make_hint and use_hint recover HighBits(r + z) when |z| <= gamma2" (seed: u64) {
+    let s = seed + 42
+    for gamma2 in [95232u64, 261888u64] {
+        for _ in 0..500 {
+            s = test_lcg(s)
+            let r = (s % Q).to_u32()
+            s = test_lcg(s)
+            let z_mag = (s % (gamma2 + 1)).to_i32()
+            let z_signed = if ((s >> 32) & 1) == 0 { z_mag } else { -z_mag }
+            let z = fq_from_i32(z_signed)
+            let h = make_hint(z, r, gamma2)
+            assert h == 0u8 || h == 1u8
+            assert use_hint(h, r, gamma2) == high_bits(fq_add(r, z), gamma2)
+        }
+    }
+}

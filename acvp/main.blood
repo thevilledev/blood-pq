@@ -34,6 +34,9 @@ fn run(folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.Io
     let sets = [
         ("ML-KEM-keyGen-FIPS203", Suite.MlkemKeyGen),
         ("ML-KEM-encapDecap-FIPS203", Suite.MlkemEncapDecap),
+        ("ML-DSA-keyGen-FIPS204", Suite.MldsaKeyGen),
+        ("ML-DSA-sigGen-FIPS204", Suite.MldsaSigGen),
+        ("ML-DSA-sigVer-FIPS204", Suite.MldsaSigVer),
     ]
     for entry in sets {
         let name = entry.0

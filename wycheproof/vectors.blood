@@ -36,10 +36,28 @@ fn Kind.file_suffix(kind: Kind) -> str {
     }
 }
 
-/// How many vectors passed, and the `tcId` of each that failed.
+/// The kinds of ML-DSA Wycheproof check.
+@derive(Copy, Eq)
+enum MldsaKind {
+    SignSeed
+    SignNoSeed
+    Verify
+}
+
+fn MldsaKind.file_suffix(kind: MldsaKind) -> str {
+    match kind {
+        .SignSeed => "sign_seed_test",
+        .SignNoSeed => "sign_noseed_test",
+        .Verify => "verify_test",
+    }
+}
+
+/// How many vectors passed, skipped, and the `tcId` of each that failed.
 struct Tally {
     passed: u64
     failed: Vec<u64>
+    skipped: u64
+    skip_reason: str
 }
 
 /// The JSON does not have the shape of the Wycheproof file expected.
@@ -59,7 +77,7 @@ const XWING_LABEL: [u8; 6] = [0x5cu8, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c]
 /// Runs every vector of a parsed Wycheproof file.
 fn run_vectors(doc: std.json.Value, kind: Kind, set: mlkem.ParamSet) -> Tally fails { Unreadable } {
     let fixture = XWingFixture { decaps_key: [0x42u8; 32], encaps_key: xwing.encaps_key([0x42u8; 32]) }
-    let tally = Tally { passed: 0, failed: Vec.new() }
+    let tally = Tally { passed: 0, failed: Vec.new(), skipped: 0, skip_reason: "" }
     let groups = field(doc, "testGroups")?
     for g in 0..groups.len() {
         let tests = field(item(groups, g)?, "tests")?
@@ -136,6 +154,91 @@ fn try_decapsulate(set: mlkem.ParamSet, decaps_key: [u8], ciphertext: [u8]) -> O
     try { .Some(mlkem.decapsulate(set, decaps_key, ciphertext)?) } catch {
         mlkem.Error.BadEncapsKey | mlkem.Error.BadDecapsKey | mlkem.Error.BadCiphertext => .None
     }
+}
+
+// ---- ML-DSA ----
+
+fn run_mldsa_vectors(doc: std.json.Value, kind: MldsaKind, set: mldsa.ParamSet) -> Tally
+    fails { Unreadable } {
+    let tally = Tally {
+        passed: 0,
+        failed: Vec.new(),
+        skipped: 0,
+        skip_reason: "Internal external-mu interface not exposed",
+    }
+    let groups = field(doc, "testGroups")?
+    for g in 0..groups.len() {
+        let group = item(groups, g)?
+        let tests = field(group, "tests")?
+        for i in 0..tests.len() {
+            let vector = item(tests, i)?
+            let id = field(vector, "tcId")?.as_u64() ?? fail Unreadable.Shape { what: "a tcId is not a number" }
+            if !has(vector, "msg") && has(vector, "mu") {
+                tally.skipped = tally.skipped + 1
+                continue
+            }
+            let passed = match kind {
+                .SignSeed => mldsa_sign_seed_passes(group, vector, set)?,
+                .SignNoSeed => mldsa_sign_noseed_passes(group, vector, set)?,
+                .Verify => mldsa_verify_passes(group, vector, set)?,
+            }
+            if passed { tally.passed = tally.passed + 1 } else { tally.failed.push(id) }
+        }
+    }
+    tally
+}
+
+fn mldsa_sign_seed_passes(group: std.json.Value, vector: std.json.Value, set: mldsa.ParamSet) -> bool
+    fails { Unreadable } {
+    let valid = is_valid(vector)?
+    let seed = array32(hex(group, "privateSeed")?) ?? return !valid
+    let msg = hex(vector, "msg")?
+    let ctx = if has(vector, "ctx") { hex(vector, "ctx")? } else { Vec.new() }
+    let rnd = if has(vector, "rnd") {
+        array32(hex(vector, "rnd")?) ?? return !valid
+    } else {
+        [0u8; 32]
+    }
+    let got: Option<Vec<u8>> = try { .Some(mldsa.sign_with_randomness(set, seed, msg, ctx, rnd)?) } catch {
+        mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext => .None
+    }
+    match got {
+        .None => !valid,
+        .Some(sig) => valid && same(sig, hex(vector, "sig")?),
+    }
+}
+
+fn mldsa_sign_noseed_passes(group: std.json.Value, vector: std.json.Value, set: mldsa.ParamSet) -> bool
+    fails { Unreadable } {
+    let valid = is_valid(vector)?
+    let sk = hex(group, "privateKey")?
+    let msg = hex(vector, "msg")?
+    let ctx = if has(vector, "ctx") { hex(vector, "ctx")? } else { Vec.new() }
+    let rnd = if has(vector, "rnd") {
+        array32(hex(vector, "rnd")?) ?? return !valid
+    } else {
+        [0u8; 32]
+    }
+    let got: Option<Vec<u8>> = try { .Some(mldsa.sign_expanded_with_randomness(set, sk, msg, ctx, rnd)?) } catch {
+        mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext => .None
+    }
+    match got {
+        .None => !valid,
+        .Some(sig) => valid && same(sig, hex(vector, "sig")?),
+    }
+}
+
+fn mldsa_verify_passes(group: std.json.Value, vector: std.json.Value, set: mldsa.ParamSet) -> bool
+    fails { Unreadable } {
+    let valid = is_valid(vector)?
+    let pk = hex(group, "publicKey")?
+    let msg = hex(vector, "msg")?
+    let sig = hex(vector, "sig")?
+    let ctx = if has(vector, "ctx") { hex(vector, "ctx")? } else { Vec.new() }
+    let verified = try { mldsa.verify(set, pk, msg, sig, ctx)?; true } catch {
+        mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext => false
+    }
+    verified == valid
 }
 
 // ---- X25519 and X-Wing ----

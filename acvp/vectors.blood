@@ -5,6 +5,9 @@ namespace acvp
 enum Suite {
     MlkemKeyGen
     MlkemEncapDecap
+    MldsaKeyGen
+    MldsaSigGen
+    MldsaSigVer
 }
 
 struct Tally {
@@ -42,6 +45,9 @@ fn run_acvp(prompt: std.json.Value, expected: std.json.Value, suite: Suite) -> T
         match suite {
             .MlkemKeyGen => run_mlkem_keygen_group(pg, p_tests, e_tests, mut tally)?,
             .MlkemEncapDecap => run_mlkem_encap_decap_group(pg, p_tests, e_tests, mut tally)?,
+            .MldsaKeyGen => run_mldsa_keygen_group(pg, p_tests, e_tests, mut tally)?,
+            .MldsaSigGen => run_mldsa_siggen_group(pg, p_tests, e_tests, mut tally)?,
+            .MldsaSigVer => run_mldsa_sigver_group(pg, p_tests, e_tests, mut tally)?,
         }
     }
     tally
@@ -164,6 +170,161 @@ fn try_mlkem_decaps(set: mlkem.ParamSet, dk: [u8], c: [u8]) -> Option<[u8; 32]> 
         mlkem.Error.BadEncapsKey | mlkem.Error.BadDecapsKey | mlkem.Error.BadCiphertext => .None
     }
 }
+
+// ---- ML-DSA ----
+
+fn mldsa_param_set(name: str) -> mldsa.ParamSet fails { Unreadable } {
+    match name {
+        "ML-DSA-44" => .Mldsa44,
+        "ML-DSA-65" => .Mldsa65,
+        "ML-DSA-87" => .Mldsa87,
+        _ => fail Unreadable.Shape { what: "unknown ML-DSA parameterSet \"$name\"" },
+    }
+}
+
+fn run_mldsa_keygen_group(
+    pg: std.json.Value,
+    p_tests: std.json.Value,
+    e_tests: std.json.Value,
+    mut tally: Tally,
+) fails { Unreadable } {
+    let param_name = str_field(pg, "parameterSet")?
+    let set = mldsa_param_set(param_name)?
+    let group_passed = 0u64
+    let group_failed = 0u64
+    for i in 0..p_tests.len() {
+        let pt = item(p_tests, i)?
+        let et = item(e_tests, i)?
+        let tc_id = matching_tc_id(pt, et)?
+        let seed = array32(hex(pt, "seed")?) ?? fail Unreadable.Shape { what: "ML-DSA keyGen seed is not 32 bytes" }
+        let kp = mldsa.keygen_from_seed(set, seed)
+        let sk = mldsa.expand_seed(set, seed)
+        let ok = same(kp.public_key, hex(et, "pk")?) && same(sk, hex(et, "sk")?)
+        if ok {
+            group_passed = group_passed + 1
+            tally.passed = tally.passed + 1
+        } else {
+            group_failed = group_failed + 1
+            tally.failed.push(tc_id)
+        }
+    }
+    let ran = group_passed + group_failed
+    tally.details.push("$param_name keyGen: $ran run, $group_passed passed, $group_failed failed")
+}
+
+fn run_mldsa_siggen_group(
+    pg: std.json.Value,
+    p_tests: std.json.Value,
+    e_tests: std.json.Value,
+    mut tally: Tally,
+) fails { Unreadable } {
+    let param_name = str_field(pg, "parameterSet")?
+    let set = mldsa_param_set(param_name)?
+    let det = bool_field(pg, "deterministic")?
+    let iface = str_field(pg, "signatureInterface")?
+    let mode = if det { "deterministic" } else { "hedged" }
+
+    if iface != "external" {
+        let n = p_tests.len()
+        tally.skipped = tally.skipped + n
+        tally.details.push("$param_name sigGen ($mode, $iface): 0 run, $n skipped (internal/externalMu interface not exposed)")
+        return
+    }
+    let prehash = str_field(pg, "preHash")?
+    if prehash != "pure" {
+        let n = p_tests.len()
+        tally.skipped = tally.skipped + n
+        tally.details.push("$param_name sigGen ($mode, $prehash): 0 run, $n skipped (HashML-DSA not supported)")
+        return
+    }
+
+    let group_passed = 0u64
+    let group_failed = 0u64
+    for i in 0..p_tests.len() {
+        let pt = item(p_tests, i)?
+        let et = item(e_tests, i)?
+        let tc_id = matching_tc_id(pt, et)?
+        let msg = hex(pt, "message")?
+        let sk = hex(pt, "sk")?
+        let ctx = if has(pt, "context") { hex(pt, "context")? } else { Vec.new() }
+        let rnd = if det {
+            [0u8; 32]
+        } else {
+            array32(hex(pt, "rnd")?) ?? fail Unreadable.Shape { what: "ML-DSA sigGen rnd is not 32 bytes" }
+        }
+        let want_sig = hex(et, "signature")?
+        let ok = try {
+            let got_sig = mldsa.sign_expanded_with_randomness(set, sk, msg, ctx, rnd)?
+            same(got_sig, want_sig)
+        } catch {
+            mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext => false
+        }
+        if ok {
+            group_passed = group_passed + 1
+            tally.passed = tally.passed + 1
+        } else {
+            group_failed = group_failed + 1
+            tally.failed.push(tc_id)
+        }
+    }
+    let ran = group_passed + group_failed
+    tally.details.push("$param_name sigGen ($mode, pure): $ran run, $group_passed passed, $group_failed failed")
+}
+
+fn run_mldsa_sigver_group(
+    pg: std.json.Value,
+    p_tests: std.json.Value,
+    e_tests: std.json.Value,
+    mut tally: Tally,
+) fails { Unreadable } {
+    let param_name = str_field(pg, "parameterSet")?
+    let set = mldsa_param_set(param_name)?
+    let iface = str_field(pg, "signatureInterface")?
+
+    if iface != "external" {
+        let n = p_tests.len()
+        tally.skipped = tally.skipped + n
+        tally.details.push("$param_name sigVer ($iface): 0 run, $n skipped (internal/externalMu interface not exposed)")
+        return
+    }
+    let prehash = str_field(pg, "preHash")?
+    if prehash != "pure" {
+        let n = p_tests.len()
+        tally.skipped = tally.skipped + n
+        tally.details.push("$param_name sigVer ($prehash): 0 run, $n skipped (HashML-DSA not supported)")
+        return
+    }
+
+    let group_passed = 0u64
+    let group_failed = 0u64
+    for i in 0..p_tests.len() {
+        let pt = item(p_tests, i)?
+        let et = item(e_tests, i)?
+        let tc_id = matching_tc_id(pt, et)?
+        let pk = hex(pt, "pk")?
+        let msg = hex(pt, "message")?
+        let sig = hex(pt, "signature")?
+        let ctx = if has(pt, "context") { hex(pt, "context")? } else { Vec.new() }
+        let want = bool_field(et, "testPassed")?
+        let got = try {
+            mldsa.verify(set, pk, msg, sig, ctx)?
+            true
+        } catch {
+            mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext => false
+        }
+        if got == want {
+            group_passed = group_passed + 1
+            tally.passed = tally.passed + 1
+        } else {
+            group_failed = group_failed + 1
+            tally.failed.push(tc_id)
+        }
+    }
+    let ran = group_passed + group_failed
+    tally.details.push("$param_name sigVer (pure): $ran run, $group_passed passed, $group_failed failed")
+}
+
+fn has(object: std.json.Value, key: str) -> bool { object.get_view(key).is_some() }
 
 // ---- JSON helpers ----
 
