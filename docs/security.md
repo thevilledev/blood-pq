@@ -77,7 +77,13 @@ the operand of a division instruction:
 - In `mldsa` signing, the number of rejection-sampling attempts varies (as FIPS 204 specifies),
   and each attempt evaluates all four rejection conditions (`||z||_inf`, `||r0||_inf`,
   `||ct0||_inf`, and hint count) and combines them before checking whether to retry, avoiding
-  secret-dependent early exits that would leak which condition failed.
+  secret-dependent early exits that would leak which condition failed. If `kappa + l > 65535`,
+  signing fails closed with `Error.SigningExhausted` rather than wrapping the 16-bit nonce.
+- In `mldsa` key generation, `rej_bounded_poly` (FIPS 204 Algorithm 31) branches only on
+  whether a uniform SHAKE256 nibble is rejected (`>= 15` for `eta = 2`, or `>= 9` for
+  `eta = 4`). Because the SHAKE256 output nibbles are uniform and independent, the rejection
+  predicate is statistically independent of the accepted secret coefficients; the accepted
+  nibble-to-coefficient mapping (`mod5_under15` and `fq_from_i32`) is branchless.
 
 The loops and branches that remain depend on public values: the parameter set, lengths, the
 rejection sampling of the public matrix from the public seed, and the number of ML-DSA signing

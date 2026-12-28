@@ -1,26 +1,124 @@
 namespace mldsa
 
-test "sk_encode and sk_decode round-trip and reject out-of-range s1/s2" {
+test "sk_encode and sk_decode round-trip and reject out-of-range s1 and s2" {
     for set in [ParamSet.Mldsa44, .Mldsa65, .Mldsa87] {
         let p = params_of(set)
-        let sk = expand_seed(set, [0x42u8; 32])
+        let sk_secret = expand_seed(set, [0x42u8; 32])
+        defer sk_secret.wipe()
+        let sk = sk_secret.expose_bytes()
         assert sk.len() == set.secret_key_len()
         let decoded = sk_decode(p, sk)?
         wipe_decoded_sk(mut decoded)
 
         // Corrupt first s1 byte so first coefficient exceeds 2 * eta
-        let bad_sk = sk.clone()
-        bad_sk[128] = 0xffu8
-        let failed = try {
-            let d = sk_decode(p, bad_sk)?
+        let bad_s1: Vec<u8> = Vec.filled(sk.len(), 0u8)
+        for i in 0..sk.len() { bad_s1[i] = sk[i] }
+        bad_s1[128] = 0xffu8
+        let s1_failed = try {
+            let d = sk_decode(p, bad_s1)?
             wipe_decoded_sk(mut d)
             false
         } catch {
             Error.BadSecretKey => true,
-            Error.BadPublicKey | Error.BadSignature | Error.BadContext => false,
+            Error.BadPublicKey | Error.BadSignature | Error.BadContext | Error.SigningExhausted => false,
         }
-        assert failed
+        assert s1_failed
+
+        // Corrupt first s2 byte so first s2 coefficient exceeds 2 * eta
+        let s2_offset = 128 + p.l * 32 * p.eta_bits
+        let bad_s2: Vec<u8> = Vec.filled(sk.len(), 0u8)
+        for i in 0..sk.len() { bad_s2[i] = sk[i] }
+        bad_s2[s2_offset] = 0xffu8
+        let s2_failed = try {
+            let d = sk_decode(p, bad_s2)?
+            wipe_decoded_sk(mut d)
+            false
+        } catch {
+            Error.BadSecretKey => true,
+            Error.BadPublicKey | Error.BadSignature | Error.BadContext | Error.SigningExhausted => false,
+        }
+        assert s2_failed
     }
+}
+
+test "sign_internal_mu rejects on ct0 norm bound alone" {
+    // Construct an ML-DSA-44 secret key with rho=0, K=0, tr=0, s1=0, s2=0,
+    // and t0[0] aligned with the first challenge c that passes z and r0 bounds,
+    // so ||c*t0||_inf >= gamma2 while z_bad=0, r0_bad=0, and h_count <= omega.
+    let p = params_of(.Mldsa44)
+    let rho: [u8; 32] = [0u8; 32]
+    let k_seed: [u8; 32] = [0u8; 32]
+    let tr: [u8; 64] = [0u8; 64]
+    let msg = std.bytes.of_str("ct0")
+    let mu = compute_mu_pure(tr, msg, [])
+
+    let rho_pp: [u8; 64] = [0u8; 64]
+    let xof_r = std.crypto.Shake256.new()
+    xof_r.update(k_seed)
+    xof_r.update([0u8; 32])
+    xof_r.update(mu)
+    xof_r.squeeze(mut rho_pp)
+    xof_r.wipe()
+
+    let a_hat = expand_a(p.k, p.l, rho)
+    let c_tilde_rejected: [u8; 32] = [0u8; 32]
+    let c_poly = POLY_ZERO
+    let kappa: u64 = 0
+    let found = false
+    while !found {
+        let y = expand_mask(p, rho_pp, kappa)
+        let y_hat = y
+        for j in 0..p.l { ntt(mut y_hat[j]) }
+        let w: [[u32; 256]; 8] = [POLY_ZERO; 8]
+        let w1: [[u32; 256]; 8] = [POLY_ZERO; 8]
+        for i in 0..p.k {
+            for j in 0..p.l { poly_add(mut w[i], multiply_ntt(a_hat[i][j], y_hat[j])) }
+            ntt_inverse(mut w[i])
+            for n in 0..N { w1[i][n] = high_bits(w[i][n], p.gamma2) }
+        }
+        let z_bad: u64 = 0
+        for j in 0..p.l { z_bad |= poly_check_norm(y[j], p.gamma1 - p.beta) }
+        let r0_bad: u64 = 0
+        for i in 0..p.k {
+            for n in 0..N {
+                r0_bad |= ct_ge_u64(ct_abs_i32(low_bits(w[i][n], p.gamma2)).to_u64(), p.gamma2 - p.beta)
+            }
+        }
+        if (z_bad | r0_bad) == 0 {
+            let w1_buf: [u8; 768] = [0u8; 768]
+            w1_encode(p, w1, mut w1_buf)
+            let xof_c = std.crypto.Shake256.new()
+            xof_c.update(mu)
+            xof_c.update(w1_buf)
+            xof_c.squeeze(mut c_tilde_rejected)
+            xof_c.wipe()
+            c_poly = sample_in_ball(p.tau, c_tilde_rejected)
+            found = true
+        } else {
+            kappa += p.l
+        }
+    }
+
+    // Align 24 coefficients of t0[0] with c_poly so (c * t0[0])[0] = 24 * 4095 = 98280 >= gamma2 (95232)
+    let t0: [[i32; 256]; 8] = [[0i32; 256]; 8]
+    let used: u64 = 0
+    for k in 0..N {
+        let ck: i32 = if c_poly[k] == 1 { 1 } else if c_poly[k] == Q - 1 { -1 } else { 0 }
+        if ck != 0 && used < 24 {
+            if k == 0 {
+                t0[0][0] = 4095 * ck
+            } else {
+                t0[0][N - k] = -4095 * ck
+            }
+            used += 1
+        }
+    }
+
+    let sk: Vec<u8> = Vec.filled(sk_len(p), 0u8)
+    sk_encode(p, rho, k_seed, tr, [POLY_ZERO; 7], [POLY_ZERO; 8], t0, mut sk)
+    let sig = sign_expanded_with_randomness(.Mldsa44, sk, msg, [], [0u8; 32])?
+    // If ct0_bad were dropped, sign would have accepted c_tilde_rejected at kappa=12.
+    assert sig[0..32] != c_tilde_rejected[0..32]
 }
 
 test "parameter set sizes match FIPS 204 Table 2" {

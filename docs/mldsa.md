@@ -14,20 +14,24 @@ pub enum ParamSet { Mldsa44, Mldsa65, Mldsa87 }
 
 pub fn keygen(set: ParamSet) -> KeyPair needs { std.sys.Random } fails { std.os.Errno }
 pub fn keygen_from_seed(set: ParamSet, seed: [u8; 32]) -> KeyPair
-pub fn expand_seed(set: ParamSet, seed: [u8; 32]) -> Vec<u8>
+pub fn expand_seed(set: ParamSet, seed: [u8; 32]) -> std.crypto.Secret<Vec<u8>>
 
-pub fn sign(set: ParamSet, seed: [u8; 32], message: [u8], context: [u8]) -> Vec<u8>
-    needs { std.sys.Random } fails { Error, std.os.Errno }
+pub fn sign(
+    set: ParamSet,
+    seed: std.crypto.Secret<[u8; 32]>,
+    message: [u8],
+    context: [u8],
+) -> Vec<u8> needs { std.sys.Random } fails { Error, std.os.Errno }
 pub fn sign_with_randomness(
     set: ParamSet,
-    seed: [u8; 32],
+    seed: std.crypto.Secret<[u8; 32]>,
     message: [u8],
     context: [u8],
     rnd: [u8; 32],
 ) -> Vec<u8> fails { Error }
 pub fn sign_deterministic_unsafe_no_hedge(
     set: ParamSet,
-    seed: [u8; 32],
+    seed: std.crypto.Secret<[u8; 32]>,
     message: [u8],
     context: [u8],
 ) -> Vec<u8> fails { Error }
@@ -81,10 +85,12 @@ by another.
 pub fn keygen(set: ParamSet) -> KeyPair needs { std.sys.Random } fails { std.os.Errno }
 pub fn keygen_from_seed(set: ParamSet, seed: [u8; 32]) -> KeyPair
 
-pub struct KeyPair {
-    pub public_key: Vec<u8>   // public
-    pub seed: [u8; 32]        // secret: storage form
+pub linear struct KeyPair {
+    pub seed: std.crypto.Secret<[u8; 32]>   // secret: linear wrapper, must be wiped
+    pub public_key: Vec<u8>                 // public
 }
+
+pub fn KeyPair.wipe(move kp: KeyPair)
 ```
 
 `keygen` draws a 32-byte seed `xi` from `std.sys.Random` and derives `public_key` (FIPS 204
@@ -143,7 +149,7 @@ rejects:
 ## `Error`
 
 ```blood
-pub enum Error { BadPublicKey, BadSecretKey, BadSignature, BadContext }
+pub enum Error { BadPublicKey, BadSecretKey, BadSignature, BadContext, SigningExhausted }
 ```
 
 `Error` derives `Copy`, `Eq` and `Show`.
@@ -156,12 +162,14 @@ pub enum Error { BadPublicKey, BadSecretKey, BadSignature, BadContext }
 
 ## Wiping secrets
 
-Arrays are wiped with `std.mem.volatile_zero`, vectors with `std.crypto.Wipe.wipe_in_place`:
+`KeyPair` is a `linear struct` wrapping `seed` in `std.crypto.Secret<[u8; 32]>`, and
+`expand_seed` returns `std.crypto.Secret<Vec<u8>>`, so Blood's linear type checker prevents
+callers from silently dropping them without wiping:
 
 ```blood
 let keys = mldsa.keygen(.Mldsa87)?
 // ... sign with keys.seed ...
-std.mem.volatile_zero(mut keys.seed)
+keys.wipe()
 ```
 
 Internally, `mldsa` wipes its working copies of `seed`, `s1`, `s2`, `t0`, `y`, `z` (including

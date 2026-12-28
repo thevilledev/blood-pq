@@ -34,16 +34,26 @@ pub enum Error {
     BadSignature
     /// The context string exceeds 255 bytes (FIPS 204 §5.2).
     BadContext
+    /// The signing rejection-sampling counter `kappa` reached the 16-bit
+    /// nonce limit (`kappa + l > 65535`) without finding an acceptable
+    /// signature; fails closed rather than wrapping `kappa`.
+    SigningExhausted
 }
 
-/// A freshly made key pair. Store `seed` (32 bytes) as the secret key and
-/// publish `public_key`.
-pub struct KeyPair {
+/// A freshly made key pair. `seed` is wrapped in `std.crypto.Secret` so
+/// callers cannot silently drop it without wiping; call `kp.seed.wipe()` or
+/// `kp.wipe()` when done.
+pub linear struct KeyPair {
     /// Secret. The 32-byte seed (`xi`) from which the expanded key is derived.
-    /// Wipe it when you are done.
-    pub seed: [u8; 32]
+    pub seed: std.crypto.Secret<[u8; 32]>
     /// Public. Send it to verifiers.
     pub public_key: Vec<u8>
+}
+
+/// Wipes the secret seed inside `kp`.
+pub fn KeyPair.wipe(move kp: KeyPair) {
+    let KeyPair { seed, public_key: _ } = kp
+    seed.wipe()
 }
 
 /// The standard's name for the set: "ML-DSA-44", "ML-DSA-65" or "ML-DSA-87".
@@ -80,6 +90,7 @@ priv fn params_of(set: ParamSet) -> Params {
 /// Makes a new key pair from the system's random source (FIPS 204 Algorithm 1).
 pub fn keygen(set: ParamSet) -> KeyPair needs { std.sys.Random } fails { std.os.Errno } {
     let seed: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero_slice(mut seed)
     random_fill(mut seed)?
     keygen_from_seed(set, seed)
 }
@@ -94,26 +105,32 @@ pub fn keygen_from_seed(set: ParamSet, seed: [u8; 32]) -> KeyPair {
     let sk: Vec<u8> = Vec.filled(sk_len(p), 0u8)
     defer std.crypto.Wipe.wipe_in_place(mut sk)
     keygen_internal(p, seed, mut pk, mut sk)
-    KeyPair { seed, public_key: pk }
+    let seed_copy = seed
+    let wrapped = std.crypto.Secret.from_mut(mut seed_copy)
+    KeyPair { seed: wrapped, public_key: pk }
 }
 
 /// Expands a 32-byte seed into the FIPS 204 encoded secret key `sk`
-/// (Algorithm 6). Prefer storing the 32-byte seed; this exists for
-/// interoperability and known-answer tests.
-pub fn expand_seed(set: ParamSet, seed: [u8; 32]) -> Vec<u8> {
+/// (Algorithm 6), wrapped in `std.crypto.Secret`. Prefer storing the 32-byte
+/// seed; this exists for interoperability and known-answer tests.
+pub fn expand_seed(set: ParamSet, seed: [u8; 32]) -> std.crypto.Secret<Vec<u8>> {
     let p = params_of(set)
     let pk: Vec<u8> = Vec.filled(pk_len(p), 0u8)
     let sk: Vec<u8> = Vec.filled(sk_len(p), 0u8)
     keygen_internal(p, seed, mut pk, mut sk)
-    sk
+    std.crypto.Secret.new(move sk)
 }
 
 /// Pure ML-DSA signing (FIPS 204 Algorithm 2), hedged with 32 bytes from
 /// `std.sys.Random`.
 ///
 /// Fails with `.BadContext` if `context.len() > 255`.
-pub fn sign(set: ParamSet, seed: [u8; 32], message: [u8], context: [u8]) -> Vec<u8>
-    needs { std.sys.Random } fails { Error, std.os.Errno } {
+pub fn sign(
+    set: ParamSet,
+    seed: std.crypto.Secret<[u8; 32]>,
+    message: [u8],
+    context: [u8],
+) -> Vec<u8> needs { std.sys.Random } fails { Error, std.os.Errno } {
     if context.len() > MAX_CONTEXT_LEN { fail Error.BadContext }
     let rnd: [u8; 32] = [0u8; 32]
     defer std.mem.volatile_zero_slice(mut rnd)
@@ -128,7 +145,7 @@ pub fn sign(set: ParamSet, seed: [u8; 32], message: [u8], context: [u8]) -> Vec<
 /// use [[sign]] so `rnd` comes from `std.sys.Random`.
 pub fn sign_with_randomness(
     set: ParamSet,
-    seed: [u8; 32],
+    seed: std.crypto.Secret<[u8; 32]>,
     message: [u8],
     context: [u8],
     rnd: [u8; 32],
@@ -138,7 +155,10 @@ pub fn sign_with_randomness(
     let pk: Vec<u8> = Vec.filled(pk_len(p), 0u8)
     let sk: Vec<u8> = Vec.filled(sk_len(p), 0u8)
     defer std.crypto.Wipe.wipe_in_place(mut sk)
-    keygen_internal(p, seed, mut pk, mut sk)
+    let seed_copy: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero_slice(mut seed_copy)
+    copy_bytes(mut seed_copy, seed.expose_bytes())
+    keygen_internal(p, seed_copy, mut pk, mut sk)
     sign_expanded_with_randomness(set, sk, message, context, rnd)?
 }
 
@@ -149,7 +169,7 @@ pub fn sign_with_randomness(
 /// only when a protocol or test vector explicitly requires deterministic mode.
 pub fn sign_deterministic_unsafe_no_hedge(
     set: ParamSet,
-    seed: [u8; 32],
+    seed: std.crypto.Secret<[u8; 32]>,
     message: [u8],
     context: [u8],
 ) -> Vec<u8> fails { Error } {

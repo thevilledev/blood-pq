@@ -124,11 +124,11 @@ pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } {
         let msg = std.bytes.of_str("hello")
         let sig = mldsa.sign(set, keys.seed, msg, [])?
         mldsa.verify(set, keys.public_key, msg, sig, [])?
-        std.mem.volatile_zero(mut keys.seed)
+        keys.wipe()
         std.sys.Stdio.write_out("signature verified\n")?
         0
     } catch {
-        mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext => 1,
+        mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext | mldsa.Error.SigningExhausted => 1,
         std.os.Errno { .. } => 1,
         std.sys.IoError { .. } => 1,
     }
@@ -238,7 +238,7 @@ The keys are random, so the hex differs on every run.
 
 ## How it is tested
 
-`blood test --release` runs 109 tests across `mlkem`, `mldsa`, `xwing`, `acvp`, `wycheproof`,
+`blood test --release` runs 112 tests across `mlkem`, `mldsa`, `xwing`, `acvp`, `wycheproof`,
 and the examples. Both `mlkem` and `mldsa` pass NIST ACVP vectors (450 run, 450 passed; 405
 ML-DSA pre-hash/internal-interface vectors skipped) and
 [Wycheproof](https://github.com/C2SP/wycheproof) vectors (4,348 run, 4,348 passed; 69 ML-DSA

@@ -198,8 +198,10 @@ fn run_mldsa_keygen_group(
         let tc_id = matching_tc_id(pt, et)?
         let seed = array32(hex(pt, "seed")?) ?? fail Unreadable.Shape { what: "ML-DSA keyGen seed is not 32 bytes" }
         let kp = mldsa.keygen_from_seed(set, seed)
+        defer kp.wipe()
         let sk = mldsa.expand_seed(set, seed)
-        let ok = same(kp.public_key, hex(et, "pk")?) && same(sk, hex(et, "sk")?)
+        defer sk.wipe()
+        let ok = same(kp.public_key, hex(et, "pk")?) && same(sk.expose_bytes(), hex(et, "sk")?)
         if ok {
             group_passed = group_passed + 1
             tally.passed = tally.passed + 1
@@ -257,7 +259,7 @@ fn run_mldsa_siggen_group(
             let got_sig = mldsa.sign_expanded_with_randomness(set, sk, msg, ctx, rnd)?
             same(got_sig, want_sig)
         } catch {
-            mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext => false
+            mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext | mldsa.Error.SigningExhausted => false
         }
         if ok {
             group_passed = group_passed + 1
@@ -310,7 +312,7 @@ fn run_mldsa_sigver_group(
             mldsa.verify(set, pk, msg, sig, ctx)?
             true
         } catch {
-            mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext => false
+            mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext | mldsa.Error.SigningExhausted => false
         }
         if got == want {
             group_passed = group_passed + 1

@@ -113,18 +113,21 @@ priv fn sk_decode(p: Params, sk: [u8]) -> DecodedSk fails { Error } {
     for i in 0..p.l {
         let (poly, poly_bad) = bit_unpack_poly_checked(p.eta_bits, p.eta, max_s, sk[pos..pos + s_stride])
         s1[i] = poly
+        std.mem.volatile_zero_slice(mut poly)
         bad |= poly_bad
         pos += s_stride
     }
     for i in 0..p.k {
         let (poly, poly_bad) = bit_unpack_poly_checked(p.eta_bits, p.eta, max_s, sk[pos..pos + s_stride])
         s2[i] = poly
+        std.mem.volatile_zero_slice(mut poly)
         bad |= poly_bad
         pos += s_stride
     }
     for i in 0..p.k {
         let (poly, _) = bit_unpack_poly_checked(13, 4096, 8191, sk[pos..pos + 416])
         t0[i] = poly
+        std.mem.volatile_zero_slice(mut poly)
         pos += 416
     }
 
@@ -253,6 +256,7 @@ priv fn sign_internal_mu(
     let kappa: u64 = 0
     let done = false
     while !done {
+        if kappa + p.l > 65535 { fail Error.SigningExhausted }
         let y = expand_mask(p, rho_pp, kappa)
         let y_hat = y
         for j in 0..p.l { ntt(mut y_hat[j]) }
@@ -260,13 +264,11 @@ priv fn sign_internal_mu(
         let w: [[u32; 256]; 8] = [POLY_ZERO; 8]
         let w1: [[u32; 256]; 8] = [POLY_ZERO; 8]
         for i in 0..p.k {
-            let acc = POLY_ZERO
             for j in 0..p.l {
-                poly_add(mut acc, multiply_ntt(a_hat[i][j], y_hat[j]))
+                poly_add(mut w[i], multiply_ntt(a_hat[i][j], y_hat[j]))
             }
-            ntt_inverse(mut acc)
-            w[i] = acc
-            for n in 0..N { w1[i][n] = high_bits(acc[n], p.gamma2) }
+            ntt_inverse(mut w[i])
+            for n in 0..N { w1[i][n] = high_bits(w[i][n], p.gamma2) }
         }
         wipe_poly_vec7(mut y_hat)
 
@@ -280,16 +282,15 @@ priv fn sign_internal_mu(
         let c_hat = sample_in_ball(p.tau, c_tilde_buf[0..p.c_tilde_len])
         ntt(mut c_hat)
 
-        // Compute z = y + NTT^-1(c_hat * s1_hat) and check ||z||_inf < gamma1 - beta.
+        // Compute z = y + NTT^-1(c_hat * s1_hat) directly into z[j] and check ||z||_inf < gamma1 - beta.
         let z: [[u32; 256]; 7] = [POLY_ZERO; 7]
         let z_bad: u64 = 0
         for j in 0..p.l {
             let cs1 = multiply_ntt(c_hat, s1_hat[j])
             ntt_inverse(mut cs1)
-            let zj = y[j]
-            poly_add(mut zj, cs1)
-            z_bad |= poly_check_norm(zj, p.gamma1 - p.beta)
-            z[j] = zj
+            z[j] = y[j]
+            poly_add(mut z[j], cs1)
+            z_bad |= poly_check_norm(z[j], p.gamma1 - p.beta)
             std.mem.volatile_zero_slice(mut cs1)
         }
 

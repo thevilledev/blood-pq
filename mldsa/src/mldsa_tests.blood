@@ -16,12 +16,14 @@ fn expect_verify_error(
         Error.BadSecretKey => want == .BadSecretKey,
         Error.BadSignature => want == .BadSignature,
         Error.BadContext => want == .BadContext,
+        Error.SigningExhausted => want == .SigningExhausted,
     }
 }
 
 test "keygen, sign (hedged and deterministic) and verify round-trip for all parameter sets" {
     for set in [ParamSet.Mldsa44, .Mldsa65, .Mldsa87] {
         let kp = keygen_from_seed(set, [0x11u8; 32])
+        defer kp.wipe()
         check_public_key(set, kp.public_key)?
 
         let msg = std.bytes.of_str("hello post-quantum world")
@@ -45,6 +47,7 @@ test "keygen, sign (hedged and deterministic) and verify round-trip for all para
 test "changed bits in message, context, public key or signature are rejected" (seed: u64) {
     let key_seed: [u8; 32] = [seed.to_u8(); 32]
     let kp = keygen_from_seed(.Mldsa87, key_seed)
+    defer kp.wipe()
     let msg = std.bytes.of_str("test message for bit flip checks")
     let ctx = std.bytes.of_str("ctx")
     let sig = sign_deterministic_unsafe_no_hedge(.Mldsa87, kp.seed, msg, ctx)?
@@ -75,6 +78,7 @@ test "changed bits in message, context, public key or signature are rejected" (s
 
 test "verify rejects wrong lengths, oversized context, out-of-range z and bad hints" {
     let kp = keygen_from_seed(.Mldsa87, [0x55u8; 32])
+    defer kp.wipe()
     let msg = std.bytes.of_str("bounds")
     let sig = sign_deterministic_unsafe_no_hedge(.Mldsa87, kp.seed, msg, [])?
 
@@ -85,7 +89,7 @@ test "verify rejects wrong lengths, oversized context, out-of-range z and bad hi
         false
     } catch {
         Error.BadContext => true,
-        Error.BadPublicKey | Error.BadSecretKey | Error.BadSignature => false,
+        Error.BadPublicKey | Error.BadSecretKey | Error.BadSignature | Error.SigningExhausted => false,
     }
     assert sign_bad_ctx
     assert expect_verify_error(.Mldsa87, kp.public_key, msg, sig, big_ctx, .BadContext)
@@ -109,4 +113,99 @@ test "verify rejects wrong lengths, oversized context, out-of-range z and bad hi
     let bad_hint_sig = sig.clone()
     bad_hint_sig[sig.len() - 1] = 76u8
     assert expect_verify_error(.Mldsa87, kp.public_key, msg, bad_hint_sig, [], .BadSignature)
+}
+
+test "verify rejects out-of-range z even when c_tilde matches w1'" {
+    // Public key with rho = 0 and t1 = 0 makes c * t1 * 2^d == 0 for every c,
+    // so w' = NTT^-1(A_hat * NTT(z)) is independent of c_tilde. We compute the
+    // exact matching c_tilde for an out-of-range z (||z||_inf == gamma1 - beta)
+    // so only the z norm check rejects the forged signature.
+    let p = params_of(.Mldsa87)
+    let pk: Vec<u8> = Vec.filled(pk_len(p), 0u8)
+    let msg = std.bytes.of_str("z-bound-only")
+    let tr: [u8; 64] = [0u8; 64]
+    std.crypto.shake256_into(pk, mut tr)
+    let mu = compute_mu_pure(tr, msg, [])
+
+    let z: [[u32; 256]; 7] = [POLY_ZERO; 7]
+    z[0][0] = (p.gamma1 - p.beta).to_u32() // exact boundary: must be strictly < gamma1 - beta
+
+    let a_hat = expand_a(p.k, p.l, [0u8; 32])
+    let z_hat = z
+    for j in 0..p.l { ntt(mut z_hat[j]) }
+    let w1: [[u32; 256]; 8] = [POLY_ZERO; 8]
+    for i in 0..p.k {
+        let acc = POLY_ZERO
+        for j in 0..p.l { poly_add(mut acc, multiply_ntt(a_hat[i][j], z_hat[j])) }
+        ntt_inverse(mut acc)
+        for n in 0..N { w1[i][n] = high_bits(acc[n], p.gamma2) }
+    }
+    let w1_buf: [u8; 1024] = [0u8; 1024]
+    w1_encode(p, w1, mut w1_buf)
+    let c_tilde: [u8; 64] = [0u8; 64]
+    let xof = std.crypto.Shake256.new()
+    xof.update(mu)
+    xof.update(w1_buf)
+    xof.squeeze(mut c_tilde)
+    xof.wipe()
+
+    let forged: Vec<u8> = Vec.filled(sig_len(p), 0u8)
+    copy_bytes(mut forged[0..64], c_tilde)
+    let pos: u64 = 64
+    let z_stride = 32 * p.z_bits
+    for j in 0..p.l {
+        bit_pack_poly(p.z_bits, p.gamma1, z[j], mut forged[pos..pos + z_stride])
+        pos += z_stride
+    }
+    assert expect_verify_error(.Mldsa87, pk, msg, forged, [], .BadSignature)
+}
+
+test "embedded FIPS 204 / ACVP KATs for ML-DSA-44, ML-DSA-65 and ML-DSA-87" {
+    // Seeds from NIST ACVP ML-DSA-keyGen-FIPS204 (tcId 1, 26, 51);
+    // pk/sk SHA3-256 hashes from ACVP expectedResults; pure deterministic
+    // signature SHA3-256 hashes cross-checked with dilithium-py 1.5.1.
+    let msg = std.bytes.of_str("FIPS 204 pure KAT")
+    let ctx = std.bytes.of_str("COMPSIG-MLDSA87-ECDSA-P384-SHA512")
+
+    let cases: [(ParamSet, str, str, str, str); 3] = [
+        (
+            .Mldsa44,
+            "0b12fa1c4d28bc2ee27d7973ae400991b26c7d97497b4f4eef66d2d945bdd22b",
+            "4452b9fcddbaabd86e515527daab8fc61f328c61320c45f3d1d0f795c66b9ba9",
+            "1322fccdcbfcf7492fdff6825d582de438baafd2baee1db16b2657f42d82bc48",
+            "635f069de1c85027e9baa43ac098f6ab0113876009b121c3be00a6442d89191f",
+        ),
+        (
+            .Mldsa65,
+            "89fa68c4fb91ef4b99881feec9c101b9b58387d20ac49067fcd0948ee63abdf7",
+            "d353e49a2d72452586aa17f6fb6d1679ba77baf1d8dd7664f619725674f97bb2",
+            "01b0c5a73f46a76a7e0a606647804ed74d7a89c2f75b50c328a5b45a5c5136a1",
+            "274492405de332feaab0c189d70a2060efc717a93ec4df09e7ad9f4b79f87d55",
+        ),
+        (
+            .Mldsa87,
+            "8998d24ac3c5bc14f7a882db264ad148bda19ca0245b5ff3619c23886eaae8e8",
+            "f85fd04b0e65c0c21f8e4806e9c95580f28f9f4b8cf97b6a2ed8481dc391226f",
+            "68d0d3619c8c91a8aac848cab071bcb102883da23a0af1900a9318646030ed25",
+            "58defa75ddc56499deb5689a2529608af32e69d63620f278b5a5d2406dfde8bf",
+        ),
+    ]
+
+    for (set, seed_hex, want_pk, want_sk, want_sig) in cases {
+        let seed: [u8; 32] = [0u8; 32]
+        let _ = std.enc.hex_decode(seed_hex, mut seed)?
+        let kp = keygen_from_seed(set, seed)
+        defer kp.wipe()
+        let sk = expand_seed(set, seed)
+        defer sk.wipe()
+        let sig = sign_deterministic_unsafe_no_hedge(set, kp.seed, msg, ctx)?
+        verify(set, kp.public_key, msg, sig, ctx)?
+
+        let pk_h = std.enc.hex_str(std.crypto.sha3_256(kp.public_key))
+        let sk_h = std.enc.hex_str(std.crypto.sha3_256(sk.expose_bytes()))
+        let sig_h = std.enc.hex_str(std.crypto.sha3_256(sig))
+        assert pk_h == want_pk
+        assert sk_h == want_sk
+        assert sig_h == want_sig
+    }
 }

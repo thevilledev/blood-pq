@@ -191,7 +191,7 @@ fn run_mldsa_vectors(doc: std.json.Value, kind: MldsaKind, set: mldsa.ParamSet) 
 fn mldsa_sign_seed_passes(group: std.json.Value, vector: std.json.Value, set: mldsa.ParamSet) -> bool
     fails { Unreadable } {
     let valid = is_valid(vector)?
-    let seed = array32(hex(group, "privateSeed")?) ?? return !valid
+    let seed_raw = array32(hex(group, "privateSeed")?) ?? return !valid
     let msg = hex(vector, "msg")?
     let ctx = if has(vector, "ctx") { hex(vector, "ctx")? } else { Vec.new() }
     let rnd = if has(vector, "rnd") {
@@ -199,9 +199,11 @@ fn mldsa_sign_seed_passes(group: std.json.Value, vector: std.json.Value, set: ml
     } else {
         [0u8; 32]
     }
+    let seed = std.crypto.Secret.new(move seed_raw)
     let got: Option<Vec<u8>> = try { .Some(mldsa.sign_with_randomness(set, seed, msg, ctx, rnd)?) } catch {
-        mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext => .None
+        mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext | mldsa.Error.SigningExhausted => .None
     }
+    seed.wipe()
     match got {
         .None => !valid,
         .Some(sig) => valid && same(sig, hex(vector, "sig")?),
@@ -220,7 +222,7 @@ fn mldsa_sign_noseed_passes(group: std.json.Value, vector: std.json.Value, set: 
         [0u8; 32]
     }
     let got: Option<Vec<u8>> = try { .Some(mldsa.sign_expanded_with_randomness(set, sk, msg, ctx, rnd)?) } catch {
-        mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext => .None
+        mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext | mldsa.Error.SigningExhausted => .None
     }
     match got {
         .None => !valid,
@@ -236,7 +238,7 @@ fn mldsa_verify_passes(group: std.json.Value, vector: std.json.Value, set: mldsa
     let sig = hex(vector, "sig")?
     let ctx = if has(vector, "ctx") { hex(vector, "ctx")? } else { Vec.new() }
     let verified = try { mldsa.verify(set, pk, msg, sig, ctx)?; true } catch {
-        mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext => false
+        mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext | mldsa.Error.SigningExhausted => false
     }
     verified == valid
 }

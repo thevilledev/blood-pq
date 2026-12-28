@@ -14,7 +14,7 @@ blood test                       # everything, unoptimized, about a minute
 blood test -k "refused"          # only tests whose name contains the text
 ```
 
-There are 109 tests: 55 for `mlkem`, 22 for `mldsa`, 16 for `xwing`, 8 for the two examples,
+There are 112 tests: 55 for `mlkem`, 25 for `mldsa`, 16 for `xwing`, 8 for the two examples,
 3 for the ACVP runner, and 5 for the Wycheproof runner. Tests sit next to the code they cover,
 in `*_tests.blood`. Results are cached, so a second run with nothing changed finishes at once.
 
