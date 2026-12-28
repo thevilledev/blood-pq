@@ -190,12 +190,38 @@ Choices worth knowing about:
 - **Randomness is drawn by `xwing`**, 64 bytes per encapsulation, and handed to `mlkem`'s
   deterministic functions. `mlkem`'s own random functions are not used.
 
+## ML-DSA
+
+`mldsa` mirrors `mlkem`'s layered layout for FIPS 204 (Algorithms 1 to 3 and 6 to 40):
+
+- `field.blood`: branchless arithmetic modulo `q = 8380417` using Solinas reduction
+  (`2^23 - q = 8191`) and masked corrections; no `/` or `%`.
+- `ntt.blood`: NTT, inverse NTT, pointwise multiplication, and the 256-entry `ZETAS` table
+  (`1753^BitRev8(i) mod q`) (Algorithms 41 to 45).
+- `rounding.blood`: `Power2Round`, `Decompose`, `HighBits`, `LowBits`, `MakeHint`, and
+  `UseHint` (Algorithms 35 to 40) using reciprocal multiplication and bit masks.
+- `encoding.blood`: `SimpleBitPack`, `BitPack`, `SimpleBitUnpack`, `BitUnpack`, `pkEncode`,
+  `pkDecode`, `HintBitPack`, `HintBitUnpack`, and `w1Encode` (Algorithms 16 to 28).
+- `sampling.blood`: `SampleInBall`, `RejNTTPoly`, `RejBoundedPoly`, `ExpandA`, `ExpandS`, and
+  `ExpandMask` (Algorithms 29 to 34).
+- `sign.blood`: `ParamSet` parameters (Table 1 and Table 2), `skEncode`/`skDecode`,
+  `ML-DSA.KeyGen_internal` (Algorithm 6), `ML-DSA.Sign_internal` (Algorithm 7), and
+  `ML-DSA.Verify_internal` (Algorithm 8).
+- `mldsa.blood`: the only file with `pub` items; implements `ML-DSA.KeyGen` (Algorithm 1),
+  `ML-DSA.Sign` (Algorithm 2), `ML-DSA.Verify` (Algorithm 3), and `check_public_key`.
+
 ## Speed
 
-Measured in a release build on a 2.8 GHz Xeon virtual machine, each of ML-KEM key generation,
-encapsulation and decapsulation takes roughly 0.1 to 0.25 ms depending on the parameter set.
-X-Wing takes roughly 0.2 ms to derive an encapsulation key, 0.3 ms to encapsulate and 0.4 ms
-to decapsulate. The measurements were noisy; treat them as an order of magnitude.
+Measured in `--release` builds:
+
+- **ML-KEM and X-Wing** (2.8 GHz Xeon VM): ML-KEM takes roughly 0.1 to 0.25 ms per operation;
+  X-Wing takes roughly 0.2 ms (encaps key), 0.3 ms (encapsulate) and 0.4 ms (decapsulate).
+- **ML-DSA-87** (`Intel(R) Xeon(R) Processor`, 2 vCPU, x86_64, Linux 6.8.0-1060-aws, Ubuntu
+  22.04, Blood 0.0.25 `--release`, 1,000 iterations with 64-byte message and 33-byte context
+  `COMPSIG-MLDSA87-ECDSA-P384-SHA512`, measured via `/usr/bin/time -v`):
+  - `keygen_from_seed`: 0.18 ms/op (0.18 s total), peak RSS 2,176 KiB.
+  - `sign_with_randomness`: 1.17 ms/op (1.17 s total), peak RSS 2,176 KiB.
+  - `verify`: 0.22 ms/op (0.22 s total), peak RSS 2,048 KiB.
 
 What a faster implementation would do, and this one does not:
 

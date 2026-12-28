@@ -5,11 +5,11 @@ see [testing.md](testing.md).
 
 ## Setup
 
-1. Install Blood 0.0.23, the version `workspace.blood` pins. Blood needs Clang 16 or newer.
+1. Install Blood 0.0.25, the version `workspace.blood` pins. Blood needs Clang 16 or newer.
 
    ```sh
    curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-   sh install.sh --version 0.0.23
+   sh install.sh --version 0.0.25
    export PATH="$HOME/.blood/bin:$PATH"
    ```
 
@@ -55,10 +55,24 @@ mlkem/
     ntt.blood                 the transform, multiplication, constant tables
     field.blood               arithmetic modulo q, Compress, Decompress
     *_tests.blood             one test file per source file
+mldsa/
+  package.blood               the package manifest (name: mldsa, sources in src/)
+  src/
+    mldsa.blood               public API; pure ML-DSA KeyGen, Sign, Verify
+    sign.blood                KeyGen_internal, Sign_internal, Verify_internal, skEncode/Decode
+    sampling.blood            SampleInBall, RejNTTPoly, RejBoundedPoly, ExpandA/S/Mask
+    encoding.blood            BitPack/Unpack, pkEncode/Decode, HintBitPack/Unpack, w1Encode
+    rounding.blood            Power2Round, Decompose, HighBits, LowBits, MakeHint, UseHint
+    ntt.blood                 NTT, inverse NTT, pointwise multiplication, ZETAS table
+    field.blood               arithmetic modulo q = 8380417 (Solinas reduction)
+    *_tests.blood             one test file per source file
 xwing/
   package.blood               the package manifest (name: xwing, depends on mlkem)
   src/xwing.blood             the whole scheme
   src/xwing_tests.blood
+acvp/                         runs NIST ACVP vectors for mlkem and mldsa; a tool, not a library
+  main.blood                  the command line: suites and summary
+  vectors.blood               ML-KEM and ML-DSA ACVP vector checks
 wycheproof/                   runs the Wycheproof vectors; a tool, not a library
   main.blood                  the command line: which files, and the summary
   vectors.blood               what each kind of vector asks

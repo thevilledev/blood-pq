@@ -1,38 +1,62 @@
 # Security notes
 
-What the `mlkem` and `xwing` packages protect against, what they do not, and what has
-actually been checked. Read this before relying on either for anything.
+What the `mlkem`, `mldsa` and `xwing` packages protect against, what they do not, and what has
+actually been checked. Read this before relying on any of them for anything.
 
 ## Status
 
 **Unaudited. Do not use it in production.**
 
-- No independent person has reviewed this code.
+- No independent review has been done.
 - No tool has examined the compiled code for timing leaks.
-- Blood is pre-alpha. Its compiler and standard library, including the SHA-3 and X25519 code
-  these packages rely on, are themselves unaudited.
+- Blood is pre-alpha (pinned to 0.0.25). Its compiler and standard library, including the SHA-3
+  and X25519 code these packages rely on, are themselves unaudited.
 - X-Wing is specified in an Internet-Draft, not a finished standard.
 - There is no validation of any kind: no FIPS 140, no CAVP certificate.
 
 ## What has been checked
 
-Correctness, by comparison with other implementations. `mlkem` reproduces the accumulated
-ML-KEM-768 vector in Go's test suite and matches a Python transcription of FIPS 203 that
-agrees with kyber-py and OpenSSL. `xwing` reproduces the first vector of the X-Wing draft and
-both X-Wing vectors shipped with Go. All 3,255 checks built from the Wycheproof vectors pass,
-including the ones that target malformed keys, the rejection path and low-order points.
+Correctness, by comparison with standard vector suites and independent implementations:
+
+- **NIST ACVP** (`usnistgov/ACVP-Server` v1.1.0.40):
+  - `ML-KEM-keyGen-FIPS203`: 75 run, 75 passed, 0 skipped (ML-KEM-512/768/1024).
+  - `ML-KEM-encapDecap-FIPS203`: 165 run, 165 passed, 0 skipped (encap, decap, encapsKeyCheck,
+    decapsKeyCheck across ML-KEM-512/768/1024).
+  - `ML-DSA-keyGen-FIPS204`: 75 run, 75 passed, 0 skipped (ML-DSA-44/65/87).
+  - `ML-DSA-sigGen-FIPS204`: 90 run, 90 passed, 270 skipped (deterministic and hedged pure
+    external interface across ML-DSA-44/65/87; skipped groups are HashML-DSA pre-hash and
+    internal/external-mu interfaces).
+  - `ML-DSA-sigVer-FIPS204`: 45 run, 45 passed, 135 skipped (pure external interface across
+    ML-DSA-44/65/87; skipped groups are HashML-DSA pre-hash and internal/external-mu
+    interfaces).
+- **Wycheproof** (`C2SP/wycheproof` `testvectors_v1`):
+  - ML-KEM-512/768/1024: 1,701 run, 1,701 passed, 0 skipped.
+  - ML-DSA-44/65/87 (`sign_seed`, `sign_noseed`, `verify`): 1,093 run, 1,093 passed, 69 skipped
+    (379 run, 379 passed, 27 skipped for ML-DSA-87; skipped vectors use the internal
+    external-mu interface without `msg`).
+  - X25519 and X-Wing: 1,554 run, 1,554 passed, 0 skipped.
+- **Independent implementation agreement:**
+  - `mlkem`: Go `crypto/mlkem`, `kyber-py`, and OpenSSL.
+  - `mldsa`: `dilithium-py 1.5.1` on 300 random inputs (60 keyGen, 60 deterministic sigGen,
+    60 hedged sigGen, 120 sigVer including 1-bit flipped rejections and the 33-byte context
+    `COMPSIG-MLDSA87-ECDSA-P384-SHA512`) across ML-DSA-44, ML-DSA-65 and ML-DSA-87.
+  - `xwing`: X-Wing draft first vector and both Go `crypto/hpke` vectors.
 
 [testing.md](testing.md) describes each of these and how to repeat it.
 
 ## What has not been checked
 
-- NIST's ACVP vectors have not been run.
+- **Compiled-code constant-time verification (`binsec` and `ctgrind`).** Blood's `tools/binsec`
+  (`binsec -sse -checkct` with Bitwuzla) and `tools/ctgrind` (Valgrind) harnesses live in the
+  `anomalyco/blood` repository and target Blood's `std.crypto` and `pkg/tls`. Neither `binsec`
+  nor `valgrind` is installed in the test environment, so neither harness could be run against
+  `mlkem`, `mldsa` or `xwing`.
+- **HashML-DSA and internal/external-mu ML-DSA interfaces** are not implemented and their ACVP
+  and Wycheproof vectors are skipped.
 - X-Wing has no Wycheproof vectors of its own. The X-Wing checks there are built from the
   X25519 vectors and cover that half of the scheme, not the whole.
-- The X-Wing draft's text was not available while this was written. Its first test vector was
-  reproduced from its known shared secret; its other vectors were not compared, and the
-  statements here about the draft's pseudocode are from memory of it.
-- The timing of the compiled code. See [Timing](#timing).
+- The X-Wing draft's text was not available while `xwing` was written. Its first test vector
+  was reproduced from its known shared secret; its other vectors were not compared.
 - Platforms other than Linux x86-64.
 - Fault attacks, power analysis and other physical attacks. Nothing here defends against them.
 
@@ -47,15 +71,23 @@ the operand of a division instruction:
 - Noise sampling only adds and subtracts bits.
 - Decapsulation computes both the real and the stand-in secret, compares ciphertexts without
   an early exit, and selects with `std.crypto.ct_copy_if`.
+- In `mldsa`, reduction modulo `q = 8380417` uses Solinas reduction and masked correction;
+  `Power2Round`, `Decompose`, `MakeHint` and `UseHint` use reciprocal multiplication and bit
+  masks, never `/` or `%`.
+- In `mldsa` signing, the number of rejection-sampling attempts varies (as FIPS 204 specifies),
+  and each attempt evaluates all four rejection conditions (`||z||_inf`, `||r0||_inf`,
+  `||ct0||_inf`, and hint count) and combines them before checking whether to retry, avoiding
+  secret-dependent early exits that would leak which condition failed.
 
-The loops and branches that remain depend on public values: the parameter set, lengths, and
-the rejection sampling of the public matrix from the public seed.
+The loops and branches that remain depend on public values: the parameter set, lengths, the
+rejection sampling of the public matrix from the public seed, and the number of ML-DSA signing
+attempts.
 
 **This is a property of the source, not a measured property of the program.** A compiler may
-turn masked arithmetic back into a branch, and no tool has checked that Blood's does not.
-Blood also checks arithmetic for overflow and array indices for range. The indices here are
-public and the overflow checks never fire, so neither should leak, but that too is reasoning
-and not measurement.
+turn masked arithmetic back into a branch, and neither `binsec` nor `ctgrind` has been run
+against the compiled binaries. Blood also checks arithmetic for overflow and array indices for
+range. The indices here are public and the overflow checks never fire, so neither should leak,
+but that too is reasoning and not measurement.
 
 ## Input checking
 
@@ -95,15 +127,17 @@ secret rests on those bytes.
 
 ## Wiping
 
-The package wipes the long-lived secret working values it holds by name: seeds, the noise
-vectors, the decrypted message, and hash outputs that contain key material.
+The packages wipe the long-lived secret working values they hold by name: seeds, ML-KEM noise
+vectors, decrypted messages, ML-DSA `s1`, `s2`, `t0`, `y`, every rejected `z` vector, `r0`,
+`cs1`, `cs2`, `ct0`, `rho_prime`, `K`, and hash outputs that contain key material.
 
 It does not, and cannot, wipe everything. Blood passes arrays by value, so secret polynomials
 are copied into callee frames and temporaries that the code has no name for. Treat wiping here
 as best effort.
 
 What a function returns is yours to wipe: the `decaps_key` vector, the `shared_secret` array,
-and any seed you supplied. [mlkem.md](mlkem.md#wiping-secrets) shows how.
+the ML-DSA `seed` array, and any expanded secret key or seed you supplied.
+[mlkem.md](mlkem.md#wiping-secrets) and [mldsa.md](mldsa.md#wiping-secrets) show how.
 
 ## X-Wing
 
