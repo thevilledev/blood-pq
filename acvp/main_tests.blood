@@ -1,0 +1,37 @@
+namespace acvp
+
+test "ACVP ML-KEM keyGen reports both passes and failures" {
+    let d_bytes: [u8; 32] = [1u8; 32]
+    let z_bytes: [u8; 32] = [2u8; 32]
+    let seed: [u8; 64] = [0u8; 64]
+    for i in 0..32 { seed[i] = d_bytes[i]; seed[32 + i] = z_bytes[i] }
+    let keys = mlkem.keygen_from_seed(.Mlkem768, seed)
+    let d = std.enc.hex_str(d_bytes)
+    let z = std.enc.hex_str(z_bytes)
+    let ek = std.enc.hex_str(keys.encaps_key)
+    let dk = std.enc.hex_str(keys.decaps_key)
+
+    let prompt = std.json.Value.parse(
+        "{\"testGroups\":[{\"tgId\":1,\"parameterSet\":\"ML-KEM-768\",\"tests\":[{\"tcId\":1,\"d\":\"$d\",\"z\":\"$z\"},{\"tcId\":2,\"d\":\"$d\",\"z\":\"$z\"}]}]}"
+    )?
+    let expected = std.json.Value.parse(
+        "{\"testGroups\":[{\"tgId\":1,\"tests\":[{\"tcId\":1,\"ek\":\"$ek\",\"dk\":\"$dk\"},{\"tcId\":2,\"ek\":\"$dk\",\"dk\":\"$ek\"}]}]}"
+    )?
+    let tally = run_acvp(prompt, expected, .MlkemKeyGen)?
+    assert tally.passed == 1
+    assert tally.failed.len() == 1 && tally.failed[0] == 2
+}
+
+test "ACVP ML-KEM encapDecap keyCheck catches wrong expected booleans" {
+    let keys = mlkem.keygen_from_seed(.Mlkem1024, [3u8; 64])
+    let ek = std.enc.hex_str(keys.encaps_key)
+    let prompt = std.json.Value.parse(
+        "{\"testGroups\":[{\"tgId\":1,\"parameterSet\":\"ML-KEM-1024\",\"function\":\"encapsulationKeyCheck\",\"tests\":[{\"tcId\":10,\"ek\":\"$ek\"},{\"tcId\":11,\"ek\":\"$ek\"}]}]}"
+    )?
+    let expected = std.json.Value.parse(
+        "{\"testGroups\":[{\"tgId\":1,\"tests\":[{\"tcId\":10,\"testPassed\":true},{\"tcId\":11,\"testPassed\":false}]}]}"
+    )?
+    let tally = run_acvp(prompt, expected, .MlkemEncapDecap)?
+    assert tally.passed == 1
+    assert tally.failed.len() == 1 && tally.failed[0] == 11
+}

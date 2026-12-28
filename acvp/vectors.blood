@@ -1,0 +1,209 @@
+/// Evaluates NIST ACVP prompt + expectedResults pairs against `mlkem`.
+namespace acvp
+
+@derive(Copy, Eq)
+enum Suite {
+    MlkemKeyGen
+    MlkemEncapDecap
+}
+
+struct Tally {
+    passed: u64
+    failed: Vec<u64>
+    skipped: u64
+    details: Vec<str>
+}
+
+enum Unreadable {
+    Shape { what: str }
+}
+
+fn run_acvp(prompt: std.json.Value, expected: std.json.Value, suite: Suite) -> Tally
+    fails { Unreadable } {
+    let tally = Tally { passed: 0, failed: Vec.new(), skipped: 0, details: Vec.new() }
+    let p_groups = field(prompt, "testGroups")?
+    let e_groups = field(expected, "testGroups")?
+    if p_groups.len() != e_groups.len() {
+        fail Unreadable.Shape { what: "prompt and expectedResults have different testGroup counts" }
+    }
+    for g in 0..p_groups.len() {
+        let pg = item(p_groups, g)?
+        let eg = item(e_groups, g)?
+        let p_tg = u64_field(pg, "tgId")?
+        let e_tg = u64_field(eg, "tgId")?
+        if p_tg != e_tg {
+            fail Unreadable.Shape { what: "mismatched tgId between prompt and expectedResults" }
+        }
+        let p_tests = field(pg, "tests")?
+        let e_tests = field(eg, "tests")?
+        if p_tests.len() != e_tests.len() {
+            fail Unreadable.Shape { what: "prompt and expectedResults have different test counts in group $p_tg" }
+        }
+        match suite {
+            .MlkemKeyGen => run_mlkem_keygen_group(pg, p_tests, e_tests, mut tally)?,
+            .MlkemEncapDecap => run_mlkem_encap_decap_group(pg, p_tests, e_tests, mut tally)?,
+        }
+    }
+    tally
+}
+
+fn run_mlkem_keygen_group(
+    pg: std.json.Value,
+    p_tests: std.json.Value,
+    e_tests: std.json.Value,
+    mut tally: Tally,
+) fails { Unreadable } {
+    let param_name = str_field(pg, "parameterSet")?
+    let set = mlkem_param_set(param_name)?
+    let group_passed = 0u64
+    let group_failed = 0u64
+    for i in 0..p_tests.len() {
+        let pt = item(p_tests, i)?
+        let et = item(e_tests, i)?
+        let tc_id = matching_tc_id(pt, et)?
+        let d = hex(pt, "d")?
+        let z = hex(pt, "z")?
+        if d.len() != 32 || z.len() != 32 {
+            fail Unreadable.Shape { what: "ML-KEM keyGen d or z is not 32 bytes" }
+        }
+        let seed: [u8; 64] = [0u8; 64]
+        for j in 0..32 {
+            seed[j] = d[j]
+            seed[32 + j] = z[j]
+        }
+        let keys = mlkem.keygen_from_seed(set, seed)
+        let ok = same(keys.encaps_key, hex(et, "ek")?) && same(keys.decaps_key, hex(et, "dk")?)
+        if ok {
+            group_passed = group_passed + 1
+            tally.passed = tally.passed + 1
+        } else {
+            group_failed = group_failed + 1
+            tally.failed.push(tc_id)
+        }
+    }
+    let ran = group_passed + group_failed
+    tally.details.push("$param_name keyGen: $ran run, $group_passed passed, $group_failed failed")
+}
+
+fn run_mlkem_encap_decap_group(
+    pg: std.json.Value,
+    p_tests: std.json.Value,
+    e_tests: std.json.Value,
+    mut tally: Tally,
+) fails { Unreadable } {
+    let param_name = str_field(pg, "parameterSet")?
+    let set = mlkem_param_set(param_name)?
+    let func = str_field(pg, "function")?
+    let group_passed = 0u64
+    let group_failed = 0u64
+    for i in 0..p_tests.len() {
+        let pt = item(p_tests, i)?
+        let et = item(e_tests, i)?
+        let tc_id = matching_tc_id(pt, et)?
+        let ok = match func {
+            "encapsulation" => {
+                let m = array32(hex(pt, "m")?) ?? fail Unreadable.Shape { what: "encapsulation m is not 32 bytes" }
+                match try_mlkem_encaps(set, hex(pt, "ek")?, m) {
+                    .Some(sent) => same(sent.ciphertext, hex(et, "c")?) && same(sent.shared_secret, hex(et, "k")?),
+                    .None => false,
+                }
+            }
+            "decapsulation" => {
+                match try_mlkem_decaps(set, hex(pt, "dk")?, hex(pt, "c")?) {
+                    .Some(secret) => same(secret, hex(et, "k")?),
+                    .None => false,
+                }
+            }
+            "encapsulationKeyCheck" => {
+                let want = bool_field(et, "testPassed")?
+                let ek = hex(pt, "ek")?
+                let got = try { mlkem.check_encaps_key(set, ek)?; true } catch {
+                    mlkem.Error.BadEncapsKey | mlkem.Error.BadDecapsKey | mlkem.Error.BadCiphertext => false
+                }
+                got == want
+            }
+            "decapsulationKeyCheck" => {
+                let want = bool_field(et, "testPassed")?
+                let dk = hex(pt, "dk")?
+                let got = try { mlkem.check_decaps_key(set, dk)?; true } catch {
+                    mlkem.Error.BadEncapsKey | mlkem.Error.BadDecapsKey | mlkem.Error.BadCiphertext => false
+                }
+                got == want
+            }
+            _ => fail Unreadable.Shape { what: "unknown ML-KEM function \"$func\"" },
+        }
+        if ok {
+            group_passed = group_passed + 1
+            tally.passed = tally.passed + 1
+        } else {
+            group_failed = group_failed + 1
+            tally.failed.push(tc_id)
+        }
+    }
+    let ran = group_passed + group_failed
+    tally.details.push("$param_name $func: $ran run, $group_passed passed, $group_failed failed")
+}
+
+fn mlkem_param_set(name: str) -> mlkem.ParamSet fails { Unreadable } {
+    match name {
+        "ML-KEM-512" => .Mlkem512,
+        "ML-KEM-768" => .Mlkem768,
+        "ML-KEM-1024" => .Mlkem1024,
+        _ => fail Unreadable.Shape { what: "unknown ML-KEM parameterSet \"$name\"" },
+    }
+}
+
+fn try_mlkem_encaps(set: mlkem.ParamSet, ek: [u8], m: [u8; 32]) -> Option<mlkem.Encapsulation> {
+    try { .Some(mlkem.encapsulate_deterministic(set, ek, m)?) } catch {
+        mlkem.Error.BadEncapsKey | mlkem.Error.BadDecapsKey | mlkem.Error.BadCiphertext => .None
+    }
+}
+
+fn try_mlkem_decaps(set: mlkem.ParamSet, dk: [u8], c: [u8]) -> Option<[u8; 32]> {
+    try { .Some(mlkem.decapsulate(set, dk, c)?) } catch {
+        mlkem.Error.BadEncapsKey | mlkem.Error.BadDecapsKey | mlkem.Error.BadCiphertext => .None
+    }
+}
+
+// ---- JSON helpers ----
+
+fn matching_tc_id(pt: std.json.Value, et: std.json.Value) -> u64 fails { Unreadable } {
+    let p_id = u64_field(pt, "tcId")?
+    let e_id = u64_field(et, "tcId")?
+    if p_id != e_id { fail Unreadable.Shape { what: "mismatched tcId $p_id vs $e_id" } }
+    p_id
+}
+
+fn field(object: std.json.Value, key: str) -> std.json.Value fails { Unreadable } {
+    try { object.get(key)? } catch { std.NotFound => fail Unreadable.Shape { what: "no \"$key\"" } }
+}
+
+fn item(list: std.json.Value, i: u64) -> std.json.Value fails { Unreadable } {
+    try { list.at(i)? } catch { std.NotFound => fail Unreadable.Shape { what: "a list is shorter than its length" } }
+}
+
+fn u64_field(object: std.json.Value, key: str) -> u64 fails { Unreadable } {
+    field(object, key)?.as_u64() ?? fail Unreadable.Shape { what: "\"$key\" is not a number" }
+}
+
+fn str_field(object: std.json.Value, key: str) -> str fails { Unreadable } {
+    field(object, key)?.as_str() ?? fail Unreadable.Shape { what: "\"$key\" is not a string" }
+}
+
+fn bool_field(object: std.json.Value, key: str) -> bool fails { Unreadable } {
+    field(object, key)?.as_bool() ?? fail Unreadable.Shape { what: "\"$key\" is not a boolean" }
+}
+
+fn hex(object: std.json.Value, key: str) -> Vec<u8> fails { Unreadable } {
+    let text = str_field(object, key)?
+    try { std.text.from_hex(text)? } catch { std.Malformed { .. } => fail Unreadable.Shape { what: "\"$key\" is not hex" } }
+}
+
+fn same(a: [u8], b: [u8]) -> bool { a.len() == b.len() && std.crypto.ct_eq(a, b) }
+
+fn array32(bytes: [u8]) -> Option<[u8; 32]> {
+    if bytes.len() != 32 { return .None }
+    let fixed: [u8; 32] = [0u8; 32]
+    for i in 0..32 { fixed[i] = bytes[i] }
+    .Some(fixed)
+}
