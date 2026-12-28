@@ -1,0 +1,16 @@
+// Runs NIST ACVP test vectors (github.com/usnistgov/ACVP-Server) against the
+// packages in this workspace.
+//
+// A tool for this repository, not something to depend on. It reads prompt and
+// expectedResults JSON pairs from a folder named on the command line (.Env,
+// .Fs) and prints a summary (.Stdio).
+Package {
+    name: "acvp"
+    version: "0.1.0"
+    entry: "acvp.main"
+    caps: [.Env, .Fs, .Stdio, .Random]
+    deps: [
+        Dep { name: "mlkem", caps: [.Random] }
+        Dep { name: "mldsa", caps: [.Random] }
+    ]
+}

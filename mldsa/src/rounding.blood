@@ -1,0 +1,100 @@
+/// High/low bit splitting and hints (FIPS 204 §7.4, Algorithms 35–40).
+///
+/// Every function here is branchless and uses no `/` or `%` instructions,
+/// because `Power2Round`, `Decompose`, `LowBits` and `MakeHint` operate on
+/// secret values during key generation and signing.
+namespace mldsa
+
+priv const D_BITS: u64 = 13
+priv const HALF_POW2_D: u32 = 4096
+
+/// Reciprocal constants `floor(2^40 / (2 * gamma2))` for branchless division
+/// by `alpha = 2 * gamma2` in `Decompose`.
+///
+/// - ML-DSA-44: `gamma2 = 95232`, `alpha = 190464`, `m = 44`.
+/// - ML-DSA-65 / ML-DSA-87: `gamma2 = 261888`, `alpha = 523776`, `m = 16`.
+priv const RECIP_ALPHA_44: u64 = 5772805
+priv const RECIP_ALPHA_65_87: u64 = 2099202
+priv const ALPHA_RECIP_BITS: u64 = 40
+
+/// Algorithm 35 (`Power2Round`): decomposes `r in 0..q` into `(r1, r0)` with
+/// `r == r1 * 2^d + r0 (mod q)` and `-2^(d-1) < r0 <= 2^(d-1)`.
+@overflow(wrap)
+priv fn power2round(r: u32) -> (u32, i32) {
+    let r1 = (r + (HALF_POW2_D - 1)) >> 13
+    let r0 = r.to_i32() - (r1 << 13).to_i32()
+    (r1, r0)
+}
+
+/// Constant-time exact `(x / alpha, x mod alpha)` for `x < q + gamma2`,
+/// where `alpha = 2 * gamma2` and `recip = floor(2^40 / alpha)`.
+@overflow(wrap)
+priv fn div_rem_alpha(x: u64, alpha: u64, recip: u64) -> (u64, u64) {
+    let q_est = (x * recip) >> ALPHA_RECIP_BITS
+    let rest = x - q_est * alpha
+    let lowered = rest - alpha
+    let was_below = std.crypto.ct_mask_u64(lowered >> 63)
+    (q_est + (~was_below & 1), lowered + (alpha & was_below))
+}
+
+/// Algorithm 36 (`Decompose`): decomposes `r in 0..q` into `(r1, r0)` for
+/// `gamma2` (`95232` for ML-DSA-44, `261888` for ML-DSA-65/87).
+@overflow(wrap)
+priv fn decompose(r: u32, gamma2: u64) -> (u32, i32) {
+    let alpha = 2 * gamma2
+    // `gamma2` is a public parameter-set constant.
+    let (m, recip) = if gamma2 == 95232 { (44u64, RECIP_ALPHA_44) } else { (16u64, RECIP_ALPHA_65_87) }
+    let r64 = r.to_u64()
+    let (q_exact, _) = div_rem_alpha(r64 + gamma2 - 1, alpha, recip)
+    let r0_raw = (r64.to_i64() - (q_exact * alpha).to_i64()).to_i32()
+    let is_wrap = std.crypto.ct_is_zero_u64(q_exact ^ m)
+    let wrap_mask = std.crypto.ct_mask_u64(is_wrap)
+    let r1 = std.crypto.ct_pick_u64(wrap_mask, 0, q_exact).to_u32()
+    let r0 = r0_raw - is_wrap.to_i32()
+    (r1, r0)
+}
+
+/// Algorithm 37 (`HighBits`): returns `r1` from `Decompose(r)`.
+priv fn high_bits(r: u32, gamma2: u64) -> u32 {
+    let (r1, _) = decompose(r, gamma2)
+    r1
+}
+
+/// Algorithm 38 (`LowBits`): returns `r0` from `Decompose(r)`.
+priv fn low_bits(r: u32, gamma2: u64) -> i32 {
+    let (_, r0) = decompose(r, gamma2)
+    r0
+}
+
+/// Algorithm 39 (`MakeHint`): returns `1` if adding `z` to `r` changes
+/// `HighBits(r)`, else `0`, in constant time.
+priv fn make_hint(z: u32, r: u32, gamma2: u64) -> u8 {
+    let r1 = high_bits(r, gamma2)
+    let v1 = high_bits(fq_add(r, z), gamma2)
+    (1 - std.crypto.ct_is_zero_u64((r1 ^ v1).to_u64())).to_u8()
+}
+
+/// Algorithm 40 (`UseHint`): adjusts `HighBits(r)` using hint bit `h in {0, 1}`,
+/// in constant time without `%`.
+@overflow(wrap)
+priv fn use_hint(h: u8, r: u32, gamma2: u64) -> u32 {
+    let m: u64 = if gamma2 == 95232 { 44 } else { 16 }
+    let (r1_u32, r0) = decompose(r, gamma2)
+    let r1 = r1_u32.to_u64()
+
+    // `0 - r0` has bit 63 set iff `r0 > 0` (since `|r0| <= gamma2 < 2^19`).
+    let r0_pos = std.crypto.ct_mask_u64((0i64 - r0.to_i64()).to_u64() >> 63)
+
+    // `(r1 + 1) mod m`
+    let up = r1 + 1
+    let up_wrap = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(up ^ m))
+    let r1_up = std.crypto.ct_pick_u64(up_wrap, 0, up)
+
+    // `(r1 - 1) mod m`
+    let dn_wrap = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(r1))
+    let r1_dn = std.crypto.ct_pick_u64(dn_wrap, m - 1, r1 - 1)
+
+    let moved = std.crypto.ct_pick_u64(r0_pos, r1_up, r1_dn)
+    let h_mask = std.crypto.ct_mask_u64(h.to_u64())
+    std.crypto.ct_pick_u64(h_mask, moved, r1).to_u32()
+}

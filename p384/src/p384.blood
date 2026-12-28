@@ -1,0 +1,301 @@
+/// NIST P-384 (secp384r1) ECDH and ECDSA with SHA-384.
+///
+/// Thin adapter over Blood v0.0.25's `pkg/tls` P-384 constant-time arithmetic:
+/// - ECDH: SEC 1 §3.3.1, NIST SP 800-56A Rev. 3 §5.7.1.2, RFC 5656 §4, RFC 10042 §2.3.2
+/// - ECDSA with SHA-384: FIPS 186-5 §6.4, RFC 6979 §3.2, RFC 5656 §3.1.2
+/// - Public point encoding: uncompressed `0x04 || X || Y` (97 bytes) only (SEC 1 §2.3.3).
+///   Compressed (`0x02`/`0x03`), hybrid (`0x06`/`0x07`), and infinity (`0x00`) encodings are
+///   refused.
+/// - Nonce generation: RFC 6979 deterministic ECDSA with SHA-384 (matching FIPS 186-5 §6.4.1
+///   and `draft-ietf-sshm-composite-sigs-04` §4.2.2.2).
+/// - Safety invariant: every call into `tls.p384_public_into`, `tls.p384_shared`, or
+///   `tls.ecdsa_p384_sign` pre-validates the local scalar with `tls.p384_scalar_valid(d)`
+///   so `pkg/tls`'s internal `ec_scalar_accepted` guard can never trap.
+///
+/// EARLY and UNAUDITED. No independent review has been done.
+namespace p384
+
+/// Bytes in a P-384 private scalar `d` (big-endian, `1 <= d < n`).
+pub const SCALAR_LEN: u64 = 48
+
+/// Bytes in an uncompressed P-384 public point `0x04 || X || Y` (SEC 1 §2.3.3).
+pub const POINT_LEN: u64 = 97
+
+/// Bytes in a P-384 ECDH shared secret (fixed-length big-endian X-coordinate, RFC 10042 §2.4).
+pub const SHARED_SECRET_LEN: u64 = 48
+
+/// Bytes in a SHA-384 digest (FIPS 180-4 §6.5).
+pub const DIGEST_LEN: u64 = 48
+
+/// Typed errors returned on invalid inputs or failed verification.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Private scalar is not 48 bytes or not in `[1, n-1]` (FIPS 186-5 §A.2).
+    BadScalar
+    /// Public point is not 97-byte uncompressed `0x04 || X || Y`, has coordinates `>= p`,
+    /// is not on P-384, or is the point at infinity (SEC 1 §3.2.2.1, RFC 5656 §4).
+    BadPoint
+    /// ECDSA signature failed verification or has `r`/`s` outside `[1, n-1]` (FIPS 186-5 §6.4.2).
+    BadSignature
+    /// ASN.1 DER `Ecdsa-Sig-Value` is malformed or non-canonical (RFC 3279 §2.2.3).
+    BadDer
+    /// SSH `mpint` is malformed, negative, truncated, trailing, or non-canonical (RFC 4251 §5).
+    BadMpint
+    /// SSH `ecdsa-sha2-nistp384` public key blob is malformed or has the wrong identifier (RFC 5656 §3.1).
+    BadKeyBlob
+    /// Private scalar `d` does not match the supplied public point `Q`.
+    KeyMismatch
+}
+
+/// Linear 48-byte P-384 private scalar (`1 <= d < n`).
+/// Cannot be copied or printed; must be explicitly consumed via [[PrivateKey.wipe]].
+pub linear struct PrivateKey {
+    priv inner: tls.Secret48
+}
+
+impl std.Show for PrivateKey {
+    fn show(x: Self, mut s: str) {
+        s.push("<REDACTED>")
+    }
+}
+
+/// Zeroes the scalar in place without consuming the handle.
+pub fn PrivateKey.zeroize(mut sk: PrivateKey) {
+    sk.inner.zeroize()
+}
+
+/// Zeroes the scalar in place and consumes the linear handle.
+pub fn PrivateKey.wipe(move sk: PrivateKey) {
+    let PrivateKey { inner } = sk
+    inner.wipe()
+}
+
+/// Returns a copy of the 48-byte big-endian private scalar.
+/// The caller is responsible for wiping the returned array with `std.mem.volatile_zero`.
+pub fn PrivateKey.to_bytes(sk: PrivateKey) -> [u8; 48] {
+    sk.inner.expose()
+}
+
+/// Linear 48-byte P-384 ECDH shared secret (big-endian X-coordinate of `d·Q`).
+/// Cannot be copied or printed; must be explicitly consumed via [[SharedSecret.wipe]].
+pub linear struct SharedSecret {
+    priv inner: tls.Secret48
+}
+
+impl std.Show for SharedSecret {
+    fn show(x: Self, mut s: str) {
+        s.push("<REDACTED>")
+    }
+}
+
+/// Returns a copy of the 48-byte shared secret.
+/// The caller is responsible for wiping the returned array with `std.mem.volatile_zero`.
+pub fn SharedSecret.expose(ss: SharedSecret) -> [u8; 48] {
+    ss.inner.expose()
+}
+
+/// Zeroes the shared secret in place without consuming the handle.
+pub fn SharedSecret.zeroize(mut ss: SharedSecret) {
+    ss.inner.zeroize()
+}
+
+/// Zeroes the shared secret in place and consumes the linear handle.
+pub fn SharedSecret.wipe(move ss: SharedSecret) {
+    let SharedSecret { inner } = ss
+    inner.wipe()
+}
+
+/// Reports whether `d` is a valid P-384 scalar (`1 <= d < n`, FIPS 186-5 §A.2).
+pub fn scalar_valid(d: [u8; 48]) -> bool {
+    tls.p384_scalar_valid(d)
+}
+
+/// Reports whether `point` is a valid uncompressed P-384 point `0x04 || X || Y` (97 bytes)
+/// with `X, Y < p`, on the curve, and not the point at infinity (SEC 1 §3.2.2.1, RFC 5656 §4).
+pub fn point_valid(point: [u8]) -> bool {
+    tls.ec_point_valid(tls.Curve.P384, point)
+}
+
+/// Generates a fresh P-384 private key using rejection sampling from `std.sys.Random`
+/// (FIPS 186-5 §A.2.1). Fails closed if the system random source fails or returns short output.
+pub fn generate_private_key() -> PrivateKey needs { std.sys.Random } fails { std.os.Errno } {
+    let candidate: [u8; 48] = [0u8; 48]
+    defer std.mem.volatile_zero(mut candidate)
+    loop {
+        random_fill(mut candidate)?
+        if tls.p384_scalar_valid(candidate) {
+            return PrivateKey { inner: tls.Secret48.from_array(candidate) }
+        }
+        std.mem.volatile_zero(mut candidate)
+    }
+}
+
+/// Imports a 48-byte big-endian private scalar after verifying `1 <= d < n` (FIPS 186-5 §A.2).
+pub fn private_key_from_bytes(bytes: [u8]) -> PrivateKey fails { Error } {
+    if bytes.len() != SCALAR_LEN {
+        fail Error.BadScalar
+    }
+    let d: [u8; 48] = [0u8; 48]
+    defer std.mem.volatile_zero(mut d)
+    for i in 0..SCALAR_LEN {
+        d[i] = bytes[i]
+    }
+    if !tls.p384_scalar_valid(d) {
+        fail Error.BadScalar
+    }
+    PrivateKey { inner: tls.Secret48.from_array(d) }
+}
+
+/// Imports and validates a 97-byte uncompressed P-384 public point `0x04 || X || Y`
+/// (SEC 1 §2.3.3, §3.2.2.1).
+pub fn public_key_from_bytes(bytes: [u8]) -> [u8; 97] fails { Error } {
+    if bytes.len() != POINT_LEN || !tls.ec_point_valid(tls.Curve.P384, bytes) {
+        fail Error.BadPoint
+    }
+    let out: [u8; 97] = [0u8; 97]
+    for i in 0..POINT_LEN {
+        out[i] = bytes[i]
+    }
+    out
+}
+
+/// Computes the 97-byte uncompressed public point `Q = d·G` (SEC 1 §3.2.1).
+pub fn public_key(sk: PrivateKey) -> [u8; 97] fails { Error } {
+    let d = sk.inner.expose()
+    defer std.mem.volatile_zero(mut d)
+    if !tls.p384_scalar_valid(d) {
+        fail Error.BadScalar
+    }
+    let out: [u8; 97] = [0u8; 97]
+    tls.p384_public_into(d, mut out)
+    out
+}
+
+/// Verifies that `public_point` is a valid P-384 point and equals `d·G` in constant time.
+pub fn validate_keypair(sk: PrivateKey, public_point: [u8]) fails { Error } {
+    let expected = public_key_from_bytes(public_point)?
+    let derived = public_key(sk)?
+    if !std.crypto.ct_eq_fixed(derived, expected) {
+        fail Error.KeyMismatch
+    }
+}
+
+/// Computes P-384 ECDH shared secret: the 48-byte big-endian X-coordinate of `d·Q`
+/// (SEC 1 §3.3.1, NIST SP 800-56A Rev. 3 §5.7.1.2, RFC 5656 §4, RFC 10042 §2.3.2).
+///
+/// Validates both the local scalar `d` and the peer point `peer_public`.
+pub fn ecdh(sk: PrivateKey, peer_public: [u8]) -> SharedSecret fails { Error } {
+    let d = sk.inner.expose()
+    defer std.mem.volatile_zero(mut d)
+    if !tls.p384_scalar_valid(d) {
+        fail Error.BadScalar
+    }
+    if !tls.ec_point_valid(tls.Curve.P384, peer_public) {
+        fail Error.BadPoint
+    }
+    let secret = try {
+        tls.p384_shared(d, peer_public)?
+    } catch {
+        tls.BadKeyShare { .. } => fail Error.BadPoint
+    }
+    SharedSecret { inner: secret }
+}
+
+/// Signs a 48-byte SHA-384 digest using RFC 6979 deterministic ECDSA-P384 (FIPS 186-5 §6.4.1,
+/// RFC 6979 §3.2), returning a strict ASN.1 DER `Ecdsa-Sig-Value` (RFC 3279 §2.2.3).
+pub fn sign_digest_der(sk: PrivateKey, digest: [u8; 48]) -> Vec<u8> fails { Error } {
+    let d = sk.inner.expose()
+    defer std.mem.volatile_zero(mut d)
+    if !tls.p384_scalar_valid(d) {
+        fail Error.BadScalar
+    }
+    tls.ecdsa_p384_sign(d, digest)
+}
+
+/// Hashes `message` with SHA-384 and signs the digest using RFC 6979 deterministic ECDSA-P384,
+/// returning a strict ASN.1 DER `Ecdsa-Sig-Value`.
+pub fn sign_der(sk: PrivateKey, message: [u8]) -> Vec<u8> fails { Error } {
+    let digest = std.crypto.sha384(message)
+    sign_digest_der(sk, digest)?
+}
+
+/// Verifies a strict ASN.1 DER `Ecdsa-Sig-Value` over a 48-byte SHA-384 digest
+/// (FIPS 186-5 §6.4.2, RFC 3279 §2.2.3).
+pub fn verify_digest_der(public_point: [u8], digest: [u8; 48], der_sig: [u8]) fails { Error } {
+    if !tls.ec_point_valid(tls.Curve.P384, public_point) {
+        fail Error.BadPoint
+    }
+    let _ = parse_der_signature(der_sig)?
+    try {
+        tls.ecdsa_verify(tls.Curve.P384, public_point, digest, der_sig)?
+    } catch {
+        tls.BadSignature {} => fail Error.BadSignature
+    }
+}
+
+/// Hashes `message` with SHA-384 and verifies a strict ASN.1 DER `Ecdsa-Sig-Value`.
+pub fn verify_der(public_point: [u8], message: [u8], der_sig: [u8]) fails { Error } {
+    let digest = std.crypto.sha384(message)
+    verify_digest_der(public_point, digest, der_sig)?
+}
+
+/// Signs a 48-byte SHA-384 digest with RFC 6979 deterministic ECDSA-P384, returning canonical
+/// SSH `mpint r || mpint s` (RFC 5656 §3.1.2, `draft-ietf-sshm-composite-sigs-04` §4.2.2.2).
+pub fn sign_digest_ssh_rs(sk: PrivateKey, digest: [u8; 48]) -> Vec<u8> fails { Error } {
+    let der = sign_digest_der(sk, digest)?
+    der_to_ssh_rs(der)?
+}
+
+/// Hashes `message` with SHA-384 and signs it with RFC 6979 deterministic ECDSA-P384,
+/// returning canonical SSH `mpint r || mpint s`.
+pub fn sign_ssh_rs(sk: PrivateKey, message: [u8]) -> Vec<u8> fails { Error } {
+    let digest = std.crypto.sha384(message)
+    sign_digest_ssh_rs(sk, digest)?
+}
+
+/// Verifies canonical SSH `mpint r || mpint s` over a 48-byte SHA-384 digest.
+pub fn verify_digest_ssh_rs(public_point: [u8], digest: [u8; 48], ssh_rs: [u8]) fails { Error } {
+    if !tls.ec_point_valid(tls.Curve.P384, public_point) {
+        fail Error.BadPoint
+    }
+    let der = ssh_rs_to_der(ssh_rs)?
+    try {
+        tls.ecdsa_verify(tls.Curve.P384, public_point, digest, der)?
+    } catch {
+        tls.BadSignature {} => fail Error.BadSignature
+    }
+}
+
+/// Hashes `message` with SHA-384 and verifies canonical SSH `mpint r || mpint s`.
+pub fn verify_ssh_rs(public_point: [u8], message: [u8], ssh_rs: [u8]) fails { Error } {
+    let digest = std.crypto.sha384(message)
+    verify_digest_ssh_rs(public_point, digest, ssh_rs)?
+}
+
+/// Signs `message` with SHA-384 + RFC 6979 ECDSA-P384 and encodes the full RFC 5656 §3.1.2
+/// wire signature blob: `string "ecdsa-sha2-nistp384" || string (mpint r || mpint s)`.
+pub fn sign_ssh(sk: PrivateKey, message: [u8]) -> Vec<u8> fails { Error } {
+    let rs = sign_ssh_rs(sk, message)?
+    encode_ssh_signature(rs)?
+}
+
+/// Verifies a full RFC 5656 §3.1.2 `ecdsa-sha2-nistp384` wire signature blob over `message`.
+pub fn verify_ssh(public_point: [u8], message: [u8], sig_blob: [u8]) fails { Error } {
+    if !tls.ec_point_valid(tls.Curve.P384, public_point) {
+        fail Error.BadPoint
+    }
+    let rs = decode_ssh_signature(sig_blob)?
+    verify_ssh_rs(public_point, message, rs)?
+}
+
+/// Fills `out` from `std.sys.Random`, failing closed on error or short read.
+priv fn random_fill(mut out: [u8]) needs { std.sys.Random } fails { std.os.Errno } {
+    let random = std.sys.Random.bytes(out.len())?
+    defer std.crypto.Wipe.wipe_in_place(mut random)
+    if random.len() != out.len() {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    for i in 0..out.len() {
+        out[i] = random[i]
+    }
+}

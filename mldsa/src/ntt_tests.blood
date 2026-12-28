@@ -1,0 +1,73 @@
+namespace mldsa
+
+/// Schoolbook polynomial multiplication modulo `X^256 + 1` and `q`.
+fn schoolbook_mul(a: [u32; 256], b: [u32; 256]) -> [u32; 256] {
+    let c = POLY_ZERO
+    for i in 0..N {
+        for j in 0..N {
+            let prod = fq_mul(a[i], b[j])
+            if i + j < N {
+                c[i + j] = fq_add(c[i + j], prod)
+            } else {
+                c[i + j - N] = fq_sub(c[i + j - N], prod)
+            }
+        }
+    }
+    c
+}
+
+fn random_poly(seed: u64) -> [u32; 256] {
+    let p = POLY_ZERO
+    let s = seed + 0x517cc1b727220a95
+    for i in 0..N {
+        s = test_lcg(s)
+        p[i] = (s % Q).to_u32()
+    }
+    p
+}
+
+test "NTT inverse undoes NTT" (seed: u64) {
+    let a = random_poly(seed)
+    let b = a
+    ntt(mut b)
+    ntt_inverse(mut b)
+    assert b == a
+}
+
+test "NTT is linear" (seed: u64) {
+    let a = random_poly(seed * 2 + 1)
+    let b = random_poly(seed * 2 + 2)
+    let sum = a
+    poly_add(mut sum, b)
+    ntt(mut sum)
+
+    let a_hat = a
+    let b_hat = b
+    ntt(mut a_hat)
+    ntt(mut b_hat)
+    poly_add(mut a_hat, b_hat)
+    assert sum == a_hat
+}
+
+test "multiplying in NTT form agrees with schoolbook multiplication mod X^256 + 1" (seed: u64) {
+    let a = random_poly(seed * 3 + 7)
+    let b = random_poly(seed * 3 + 11)
+    let expected = schoolbook_mul(a, b)
+
+    let a_hat = a
+    let b_hat = b
+    ntt(mut a_hat)
+    ntt(mut b_hat)
+    let got = multiply_ntt(a_hat, b_hat)
+    ntt_inverse(mut got)
+    assert got == expected
+}
+
+test "NTT handles maximum coefficients (q - 1) without overflow" {
+    let a: [u32; 256] = [Q32 - 1; 256]
+    let b = a
+    ntt(mut b)
+    for i in 0..N { assert b[i] < Q32 }
+    ntt_inverse(mut b)
+    assert b == a
+}

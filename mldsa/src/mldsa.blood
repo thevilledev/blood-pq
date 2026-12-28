@@ -1,0 +1,237 @@
+/// ML-DSA, the module-lattice digital signature standard of FIPS 204, in all
+/// three sizes (ML-DSA-44, ML-DSA-65, and ML-DSA-87).
+///
+/// Pure ML-DSA only (no HashML-DSA). The 32-byte seed is the storage form for
+/// signing keys. Signing is hedged with system randomness by default.
+///
+/// EARLY and UNAUDITED. See `docs/security.md` before relying on it.
+namespace mldsa
+
+/// Which size of ML-DSA to use (FIPS 204 Table 1).
+@derive(Copy, Eq, Show)
+pub enum ParamSet {
+    Mldsa44
+    Mldsa65
+    Mldsa87
+}
+
+/// Bytes in the seed a key pair is derived from (FIPS 204 Algorithm 1).
+pub const SEED_LEN: u64 = 32
+
+/// Maximum length of the optional context string in bytes (FIPS 204 §5.2).
+pub const MAX_CONTEXT_LEN: u64 = 255
+
+/// Why an input or signature was refused.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The public key has the wrong length for this parameter set.
+    BadPublicKey
+    /// The expanded secret key has the wrong length or contains out-of-range
+    /// secret polynomial coefficients.
+    BadSecretKey
+    /// The signature has the wrong length, malformed hints, out-of-range `z`,
+    /// or does not verify for the public key, message and context.
+    BadSignature
+    /// The context string exceeds 255 bytes (FIPS 204 §5.2).
+    BadContext
+    /// The signing rejection-sampling counter `kappa` reached the 16-bit
+    /// nonce limit (`kappa + l > 65535`) without finding an acceptable
+    /// signature; fails closed rather than wrapping `kappa`.
+    SigningExhausted
+}
+
+/// A freshly made key pair. `seed` is wrapped in `std.crypto.Secret` so
+/// callers cannot silently drop it without wiping; call `kp.seed.wipe()` or
+/// `kp.wipe()` when done.
+pub linear struct KeyPair {
+    /// Secret. The 32-byte seed (`xi`) from which the expanded key is derived.
+    pub seed: std.crypto.Secret<[u8; 32]>
+    /// Public. Send it to verifiers.
+    pub public_key: Vec<u8>
+}
+
+/// Wipes the secret seed inside `kp`.
+pub fn KeyPair.wipe(move kp: KeyPair) {
+    let KeyPair { seed, public_key: _ } = kp
+    seed.wipe()
+}
+
+/// The standard's name for the set: "ML-DSA-44", "ML-DSA-65" or "ML-DSA-87".
+pub fn ParamSet.name(set: ParamSet) -> str {
+    match set { .Mldsa44 => "ML-DSA-44", .Mldsa65 => "ML-DSA-65", .Mldsa87 => "ML-DSA-87" }
+}
+
+/// Bytes in a public key: 1312, 1952 or 2592 (FIPS 204 Table 2).
+pub fn ParamSet.public_key_len(set: ParamSet) -> u64 { pk_len(params_of(set)) }
+
+/// Bytes in an expanded FIPS 204 secret key: 2560, 4032 or 4896 (FIPS 204 Table 2).
+pub fn ParamSet.secret_key_len(set: ParamSet) -> u64 { sk_len(params_of(set)) }
+
+/// Bytes in a signature: 2420, 3309 or 4627 (FIPS 204 Table 2).
+pub fn ParamSet.signature_len(set: ParamSet) -> u64 { sig_len(params_of(set)) }
+
+priv fn params_of(set: ParamSet) -> Params {
+    match set {
+        .Mldsa44 => Params {
+            k: 4, l: 4, eta: 2, eta_bits: 3, tau: 39, beta: 78,
+            gamma1: 131072, z_bits: 18, gamma2: 95232, w1_bits: 6, omega: 80, c_tilde_len: 32,
+        },
+        .Mldsa65 => Params {
+            k: 6, l: 5, eta: 4, eta_bits: 4, tau: 49, beta: 196,
+            gamma1: 524288, z_bits: 20, gamma2: 261888, w1_bits: 4, omega: 55, c_tilde_len: 48,
+        },
+        .Mldsa87 => Params {
+            k: 8, l: 7, eta: 2, eta_bits: 3, tau: 60, beta: 120,
+            gamma1: 524288, z_bits: 20, gamma2: 261888, w1_bits: 4, omega: 75, c_tilde_len: 64,
+        },
+    }
+}
+
+/// Makes a new key pair from the system's random source (FIPS 204 Algorithm 1).
+pub fn keygen(set: ParamSet) -> KeyPair needs { std.sys.Random } fails { std.os.Errno } {
+    let seed: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero_slice(mut seed)
+    random_fill(mut seed)?
+    keygen_from_seed(set, seed)
+}
+
+/// Derives the key pair belonging to a 32-byte seed (FIPS 204 Algorithm 6).
+///
+/// The same seed and parameter set always produce the same public key, so
+/// storing the 32-byte seed is sufficient.
+pub fn keygen_from_seed(set: ParamSet, seed: [u8; 32]) -> KeyPair {
+    let p = params_of(set)
+    let pk: Vec<u8> = Vec.filled(pk_len(p), 0u8)
+    let sk: Vec<u8> = Vec.filled(sk_len(p), 0u8)
+    defer std.crypto.Wipe.wipe_in_place(mut sk)
+    keygen_internal(p, seed, mut pk, mut sk)
+    let seed_copy = seed
+    let wrapped = std.crypto.Secret.from_mut(mut seed_copy)
+    KeyPair { seed: wrapped, public_key: pk }
+}
+
+/// Expands a 32-byte seed into the FIPS 204 encoded secret key `sk`
+/// (Algorithm 6), wrapped in `std.crypto.Secret`. Prefer storing the 32-byte
+/// seed; this exists for interoperability and known-answer tests.
+pub fn expand_seed(set: ParamSet, seed: [u8; 32]) -> std.crypto.Secret<Vec<u8>> {
+    let p = params_of(set)
+    let pk: Vec<u8> = Vec.filled(pk_len(p), 0u8)
+    let sk: Vec<u8> = Vec.filled(sk_len(p), 0u8)
+    keygen_internal(p, seed, mut pk, mut sk)
+    std.crypto.Secret.new(move sk)
+}
+
+/// Pure ML-DSA signing (FIPS 204 Algorithm 2), hedged with 32 bytes from
+/// `std.sys.Random`.
+///
+/// Fails with `.BadContext` if `context.len() > 255`.
+pub fn sign(
+    set: ParamSet,
+    seed: std.crypto.Secret<[u8; 32]>,
+    message: [u8],
+    context: [u8],
+) -> Vec<u8> needs { std.sys.Random } fails { Error, std.os.Errno } {
+    if context.len() > MAX_CONTEXT_LEN { fail Error.BadContext }
+    let rnd: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero_slice(mut rnd)
+    random_fill(mut rnd)?
+    sign_with_randomness(set, seed, message, context, rnd)?
+}
+
+/// Pure ML-DSA signing with caller-supplied 32-byte randomness `rnd`
+/// (FIPS 204 Algorithm 2 + Algorithm 7).
+///
+/// Exists for hedged known-answer tests (such as NIST ACVP). Outside tests,
+/// use [[sign]] so `rnd` comes from `std.sys.Random`.
+pub fn sign_with_randomness(
+    set: ParamSet,
+    seed: std.crypto.Secret<[u8; 32]>,
+    message: [u8],
+    context: [u8],
+    rnd: [u8; 32],
+) -> Vec<u8> fails { Error } {
+    if context.len() > MAX_CONTEXT_LEN { fail Error.BadContext }
+    let p = params_of(set)
+    let pk: Vec<u8> = Vec.filled(pk_len(p), 0u8)
+    let sk: Vec<u8> = Vec.filled(sk_len(p), 0u8)
+    defer std.crypto.Wipe.wipe_in_place(mut sk)
+    let seed_copy: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero_slice(mut seed_copy)
+    copy_bytes(mut seed_copy, seed.expose_bytes())
+    keygen_internal(p, seed_copy, mut pk, mut sk)
+    sign_expanded_with_randomness(set, sk, message, context, rnd)?
+}
+
+/// Deterministic pure ML-DSA signing (`rnd = 0^32`, FIPS 204 §5.2).
+///
+/// Named so nobody picks it by accident: hedged [[sign]] is the default and
+/// protects against fault attacks and repeated-nonce side channels. Use this
+/// only when a protocol or test vector explicitly requires deterministic mode.
+pub fn sign_deterministic_unsafe_no_hedge(
+    set: ParamSet,
+    seed: std.crypto.Secret<[u8; 32]>,
+    message: [u8],
+    context: [u8],
+) -> Vec<u8> fails { Error } {
+    sign_with_randomness(set, seed, message, context, [0u8; 32])?
+}
+
+/// Pure ML-DSA signing from an expanded FIPS 204 secret key `sk` and explicit
+/// 32-byte `rnd` (Algorithms 2 & 7).
+///
+/// Fails with `.BadContext` if `context.len() > 255`, or `.BadSecretKey` if
+/// `secret_key` has the wrong length or out-of-range `s1`/`s2` coefficients.
+pub fn sign_expanded_with_randomness(
+    set: ParamSet,
+    secret_key: [u8],
+    message: [u8],
+    context: [u8],
+    rnd: [u8; 32],
+) -> Vec<u8> fails { Error } {
+    if context.len() > MAX_CONTEXT_LEN { fail Error.BadContext }
+    let p = params_of(set)
+    if secret_key.len() != sk_len(p) { fail Error.BadSecretKey }
+    let tr: [u8; 64] = [0u8; 64]
+    copy_bytes(mut tr, secret_key[64..128])
+    let mu = compute_mu_pure(tr, message, context)
+    let sig: Vec<u8> = Vec.filled(sig_len(p), 0u8)
+    sign_internal_mu(p, secret_key, mu, rnd, mut sig)?
+    sig
+}
+
+/// Pure ML-DSA verification (FIPS 204 Algorithm 3).
+///
+/// Fails with `.BadContext` if `context.len() > 255`, `.BadPublicKey` if
+/// `public_key` has the wrong length, or `.BadSignature` if `signature` has
+/// the wrong length, malformed hints, out-of-range `z`, or fails verification.
+pub fn verify(
+    set: ParamSet,
+    public_key: [u8],
+    message: [u8],
+    signature: [u8],
+    context: [u8],
+) fails { Error } {
+    if context.len() > MAX_CONTEXT_LEN { fail Error.BadContext }
+    check_public_key(set, public_key)?
+    let p = params_of(set)
+    if signature.len() != sig_len(p) { fail Error.BadSignature }
+    let tr: [u8; 64] = [0u8; 64]
+    std.crypto.shake256_into(public_key, mut tr)
+    let mu = compute_mu_pure(tr, message, context)
+    verify_internal_mu(p, public_key, mu, signature)?
+}
+
+/// Checks that `public_key` is well-formed for `set` (FIPS 204 §5.3): exact
+/// byte length for `set`. (Every 10-bit `t1` coefficient in `0..1024` is valid
+/// since `Power2Round(q - 1) = 1023`.)
+pub fn check_public_key(set: ParamSet, public_key: [u8]) fails { Error } {
+    if public_key.len() != set.public_key_len() { fail Error.BadPublicKey }
+}
+
+/// Fills `out` from the system's random source.
+priv fn random_fill(mut out: [u8]) needs { std.sys.Random } fails { std.os.Errno } {
+    let random = std.sys.Random.bytes(out.len())?
+    defer std.crypto.Wipe.wipe_in_place(mut random)
+    if random.len() != out.len() { fail std.os.Errno { code: std.os.EIO } }
+    copy_bytes(mut out, random)
+}

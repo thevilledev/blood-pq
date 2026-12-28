@@ -1,0 +1,40 @@
+namespace mldsa
+
+test "sample_in_ball produces exact weight tau with entries in {-1, 0, +1}" (seed: u64) {
+    let rho: [u8; 64] = [seed.to_u8(); 64]
+    for tau in [39u64, 49, 60] {
+        let c = sample_in_ball(tau, rho)
+        let weight: u64 = 0
+        for i in 0..N {
+            assert c[i] == 0u32 || c[i] == 1u32 || c[i] == Q32 - 1
+            if c[i] != 0u32 { weight += 1 }
+        }
+        assert weight == tau
+    }
+}
+
+test "rej_ntt_poly stays below q and depends on both matrix coordinates" (seed: u64) {
+    let rho: [u8; 32] = [seed.to_u8(); 32]
+    let a = rej_ntt_poly(rho, 0u8, 1u8)
+    let b = rej_ntt_poly(rho, 1u8, 0u8)
+    for i in 0..N {
+        assert a[i] < Q32 && b[i] < Q32
+    }
+    assert a != b
+}
+
+test "rej_bounded_poly coefficients lie in [-eta, eta] for eta = 2 and 4" (seed: u64) {
+    let rho_prime: [u8; 64] = [seed.to_u8(); 64]
+    for eta in [2u64, 4] {
+        let p = rej_bounded_poly(eta, rho_prime, seed.to_u16())
+        for i in 0..N {
+            assert fq_abs_centered(p[i]).to_u64() <= eta
+        }
+    }
+}
+
+test "mod5_under15 matches % 5 for every valid nibble 0..15" {
+    for n in 0u64..15 {
+        assert mod5_under15(n) == n % 5
+    }
+}

@@ -30,6 +30,7 @@ fn run(folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.Io
     let all_passed = true
     let unreadable = false
     let total = 0u64
+    let total_skipped = 0u64
     let runs = 0u64
 
     for set in [mlkem.ParamSet.Mlkem512, .Mlkem768, .Mlkem1024] {
@@ -39,6 +40,22 @@ fn run(folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.Io
                 .Some(tally) => {
                     report(name, tally)?
                     total = total + tally.passed + tally.failed.len()
+                    total_skipped = total_skipped + tally.skipped
+                    runs = runs + 1
+                    if tally.failed.len() > 0 { all_passed = false }
+                }
+                .None => { unreadable = true }
+            }
+        }
+    }
+    for dsa_set in [mldsa.ParamSet.Mldsa44, .Mldsa65, .Mldsa87] {
+        for dsa_kind in [MldsaKind.SignSeed, .SignNoSeed, .Verify] {
+            let name = "mldsa_${mldsa_word(dsa_set)}_${dsa_kind.file_suffix()}.json"
+            match run_mldsa_file("$folder/$name", dsa_kind, dsa_set)? {
+                .Some(tally) => {
+                    report(name, tally)?
+                    total = total + tally.passed + tally.failed.len()
+                    total_skipped = total_skipped + tally.skipped
                     runs = runs + 1
                     if tally.failed.len() > 0 { all_passed = false }
                 }
@@ -52,6 +69,7 @@ fn run(folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.Io
             .Some(tally) => {
                 report("$name ${kind.file_suffix()}", tally)?
                 total = total + tally.passed + tally.failed.len()
+                total_skipped = total_skipped + tally.skipped
                 runs = runs + 1
                 if tally.failed.len() > 0 { all_passed = false }
             }
@@ -61,7 +79,7 @@ fn run(folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.Io
 
     if unreadable { return 2 }
     let verdict = if all_passed { "all passed" } else { "FAILURES" }
-    std.sys.Stdio.write_out("$total vectors checked in $runs runs: $verdict\n")?
+    std.sys.Stdio.write_out("$total vectors checked ($total_skipped skipped) in $runs runs: $verdict\n")?
     if all_passed { 0 } else { 1 }
 }
 
@@ -88,14 +106,43 @@ fn run_file(path: str, kind: Kind, set: mlkem.ParamSet) -> Option<Tally>
     }
 }
 
+/// Reads and runs one ML-DSA file. Prints why and returns `.None` if it cannot.
+fn run_mldsa_file(path: str, kind: MldsaKind, set: mldsa.ParamSet) -> Option<Tally>
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        _ => {
+            std.sys.Stdio.write_out("cannot read $path\n")?
+            return .None
+        }
+    }
+    let doc = try { std.json.Value.parse_bytes(bytes)? } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.write_out("$path is not JSON\n")?
+            return .None
+        }
+    }
+    try { .Some(run_mldsa_vectors(doc, kind, set)?) } catch {
+        Unreadable.Shape { what } => {
+            std.sys.Stdio.write_out("$path is not the Wycheproof file expected: $what\n")?
+            .None
+        }
+    }
+}
+
 /// The number each ML-KEM file name carries.
 fn set_word(set: mlkem.ParamSet) -> str {
     match set { .Mlkem512 => "512", .Mlkem768 => "768", .Mlkem1024 => "1024" }
 }
 
+/// The number each ML-DSA file name carries.
+fn mldsa_word(set: mldsa.ParamSet) -> str {
+    match set { .Mldsa44 => "44", .Mldsa65 => "65", .Mldsa87 => "87" }
+}
+
 fn report(name: str, tally: Tally) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let skip_note = if tally.skipped > 0 { ", ${tally.skipped} skipped (${tally.skip_reason})" } else { "" }
     if tally.failed.len() == 0 {
-        std.sys.Stdio.write_out("ok    $name: ${tally.passed} passed\n")?
+        std.sys.Stdio.write_out("ok    $name: ${tally.passed} passed$skip_note\n")?
         return
     }
     // The first few are enough to start looking.
@@ -107,5 +154,5 @@ fn report(name: str, tally: Tally) needs { std.sys.Stdio } fails { std.sys.IoErr
         shown = shown + 1
     }
     let more = if tally.failed.len() > shown { " and ${tally.failed.len() - shown} more" } else { "" }
-    std.sys.Stdio.write_out("FAIL  $name: ${tally.passed} passed, ${tally.failed.len()} failed: tcId$ids$more\n")?
+    std.sys.Stdio.write_out("FAIL  $name: ${tally.passed} passed, ${tally.failed.len()} failed$skip_note: tcId$ids$more\n")?
 }

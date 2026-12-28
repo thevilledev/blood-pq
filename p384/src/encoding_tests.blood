@@ -1,0 +1,257 @@
+namespace p384
+
+priv fn enc_hex_bytes(s: str) -> Vec<u8> {
+    let n = s.len() / 2
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        let hi = enc_hex_nibble(s.byte(i * 2))
+        let lo = enc_hex_nibble(s.byte(i * 2 + 1))
+        out.push((hi << 4) | lo)
+    }
+    out
+}
+
+priv fn enc_hex48(s: str) -> [u8; 48] {
+    let v = enc_hex_bytes(s)
+    assert v.len() == 48
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0..48 { out[i] = v[i] }
+    out
+}
+
+priv fn enc_hex_nibble(b: u8) -> u8 {
+    if b >= 0x30 && b <= 0x39 { return b - 0x30 }
+    if b >= 0x61 && b <= 0x66 { return b - 0x61 + 10 }
+    if b >= 0x41 && b <= 0x46 { return b - 0x41 + 10 }
+    assert false
+    0
+}
+
+priv fn enc_order_n() -> [u8; 48] {
+    enc_hex48("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")
+}
+
+test "DER and SSH mpint round trips on boundary (r, s) values" {
+    let one: [u8; 48] = [0u8; 48]
+    one[47] = 1
+
+    let hi_bit: [u8; 48] = [0u8; 48]
+    hi_bit[47] = 0x80
+
+    let n_minus_1 = enc_order_n()
+    n_minus_1[47] = n_minus_1[47] - 1
+
+    let mid: [u8; 48] = [0u8; 48]
+    mid[0] = 0x7f
+    mid[47] = 0x01
+
+    // (1, n-1)
+    let der1 = encode_der_signature(one, n_minus_1)?
+    let p1 = parse_der_signature(der1)?
+    assert p1.r == one && p1.s == n_minus_1
+    let rs1 = der_to_ssh_rs(der1)?
+    assert ssh_rs_to_der(rs1)? == der1
+
+    // (0x80, 0x7f..01): r needs 0x00 sign prefix in both DER and mpint, s does not.
+    let der2 = encode_der_signature(hi_bit, mid)?
+    let p2 = parse_der_signature(der2)?
+    assert p2.r == hi_bit && p2.s == mid
+    let rs2 = der_to_ssh_rs(der2)?
+    // mpint(0x80) = 00 00 00 02 00 80 (6 bytes); mpint(0x7f..01) = 00 00 00 30 7f..01 (52 bytes)
+    assert rs2.len() == 58
+    assert rs2[3] == 2 && rs2[4] == 0x00 && rs2[5] == 0x80
+    assert rs2[9] == 48 && rs2[10] == 0x7f
+    assert ssh_rs_to_der(rs2)? == der2
+}
+
+test "adversarial DER signatures rejected with typed errors" {
+    // Valid baseline: r = 1, s = 1 -> 30 06 02 01 01 02 01 01
+    let good = enc_hex_bytes("3006020101020101")
+    let parsed = parse_der_signature(good)?
+    assert parsed.r[47] == 1 && parsed.s[47] == 1
+
+    // Trailing byte
+    assert (try parse_der_signature(enc_hex_bytes("300602010102010100"))).err() == .Some(Error.BadDer)
+    // Wrong outer tag
+    assert (try parse_der_signature(enc_hex_bytes("3106020101020101"))).err() == .Some(Error.BadDer)
+    // Long-form SEQUENCE length (non-minimal)
+    assert (try parse_der_signature(enc_hex_bytes("308106020101020101"))).err() == .Some(Error.BadDer)
+    // Long-form INTEGER length
+    assert (try parse_der_signature(enc_hex_bytes("300702810101020101"))).err() == .Some(Error.BadDer)
+    // Negative INTEGER (0x80 without 0x00)
+    assert (try parse_der_signature(enc_hex_bytes("3006020180020101"))).err() == .Some(Error.BadDer)
+    // Redundant leading 0x00 (0x00 0x7f)
+    assert (try parse_der_signature(enc_hex_bytes("30070202007f020101"))).err() == .Some(Error.BadDer)
+    // Zero-length INTEGER
+    assert (try parse_der_signature(enc_hex_bytes("30050200020101"))).err() == .Some(Error.BadDer)
+    // Extra 3rd INTEGER
+    assert (try parse_der_signature(enc_hex_bytes("3009020101020101020101"))).err() == .Some(Error.BadDer)
+    // r == 0 (canonical DER 0, out of range [1, n-1])
+    assert (try parse_der_signature(enc_hex_bytes("3006020100020101"))).err() == .Some(Error.BadSignature)
+    // s == 0
+    assert (try parse_der_signature(enc_hex_bytes("3006020101020100"))).err() == .Some(Error.BadSignature)
+    // r == n (out of range [1, n-1])
+    let der_r_eq_n = enc_hex_bytes(
+        "3036023100ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973020101"
+    )
+    assert (try parse_der_signature(der_r_eq_n)).err() == .Some(Error.BadSignature)
+}
+
+test "adversarial SSH mpint signatures rejected (SIG-6)" {
+    // Valid baseline: r = 1, s = 1
+    let good = enc_hex_bytes("00000001010000000101")
+    let parsed = parse_ssh_rs(good)?
+    assert parsed.r[47] == 1 && parsed.s[47] == 1
+
+    // Trailing byte
+    assert (try parse_ssh_rs(enc_hex_bytes("0000000101000000010100"))).err() == .Some(Error.BadMpint)
+    // Truncated
+    assert (try parse_ssh_rs(enc_hex_bytes("00000001010000000201"))).err() == .Some(Error.BadMpint)
+    // Non-canonical zero (len=1, byte=0x00)
+    assert (try parse_ssh_rs(enc_hex_bytes("00000001000000000101"))).err() == .Some(Error.BadMpint)
+    // Redundant leading 0x00 (len=2, 0x00 0x7f)
+    assert (try parse_ssh_rs(enc_hex_bytes("00000002007f0000000101"))).err() == .Some(Error.BadMpint)
+    // Negative mpint (MSB set without leading 0x00)
+    assert (try parse_ssh_rs(enc_hex_bytes("00000001800000000101"))).err() == .Some(Error.BadMpint)
+    // Canonical zero (len=0) -> out of range [1, n-1]
+    assert (try parse_ssh_rs(enc_hex_bytes("000000000000000101"))).err() == .Some(Error.BadMpint)
+    assert (try parse_ssh_rs(enc_hex_bytes("00000000000000020080"))).err() == .Some(Error.BadSignature)
+    // r == n -> out of range [1, n-1]
+    let rs_r_eq_n = enc_hex_bytes(
+        "0000003100ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc529730000000101"
+    )
+    assert (try parse_ssh_rs(rs_r_eq_n)).err() == .Some(Error.BadSignature)
+}
+
+test "SSH ecdsa-sha2-nistp384 public key and signature blobs (KEY-4, SIG-5)" {
+    let sk = private_key_from_bytes(enc_hex48(
+        "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5"
+    ))?
+    defer sk.wipe()
+    let pk = public_key(sk)?
+
+    let pub_blob = encode_ssh_public_key(pk)?
+    assert pub_blob.len() == SSH_PUBLIC_KEY_LEN
+    assert decode_ssh_public_key(pub_blob)? == pk
+
+    // Wrong key type in blob
+    let bad_alg = pub_blob.clone()
+    bad_alg[22] = 0x36 // "ecdsa-sha2-nistp386"
+    assert (try decode_ssh_public_key(bad_alg)).err() == .Some(Error.BadKeyBlob)
+
+    // Wrong curve name in blob
+    let bad_curve = pub_blob.clone()
+    bad_curve[34] = 0x36 // "nistp386"
+    assert (try decode_ssh_public_key(bad_curve)).err() == .Some(Error.BadKeyBlob)
+
+    // Corrupt point inside blob
+    let bad_q = pub_blob.clone()
+    bad_q[135] = bad_q[135] ^ 0x01
+    assert (try decode_ssh_public_key(bad_q)).err() == .Some(Error.BadPoint)
+
+    // Trailing byte on public key blob
+    let trailing_pub = pub_blob.clone()
+    trailing_pub.push(0x00)
+    assert (try decode_ssh_public_key(trailing_pub)).err() == .Some(Error.BadKeyBlob)
+
+    // Signature blob round trip & tampering
+    let sig_blob = sign_ssh(sk, std.bytes.of_str("ssh wire test"))?
+    let inner_rs = decode_ssh_signature(sig_blob)?
+    assert encode_ssh_signature(inner_rs)? == sig_blob
+    verify_ssh(pk, std.bytes.of_str("ssh wire test"), sig_blob)?
+
+    let trailing_sig = sig_blob.clone()
+    trailing_sig.push(0x00)
+    assert (try decode_ssh_signature(trailing_sig)).err() == .Some(Error.BadSignature)
+
+    // mpint private key round trip & rejection
+    let mpint_d_sec = encode_mpint_private_key(sk)?
+    defer mpint_d_sec.wipe()
+    let sk_rt = decode_mpint_private_key(mpint_d_sec.expose_bytes())?
+    defer sk_rt.wipe()
+    assert sk_rt.to_bytes() == sk.to_bytes()
+
+    // Reject d = 0, negative mpint, redundant leading zero
+    match (try decode_mpint_private_key(enc_hex_bytes("0000000100"))) {
+        .Ok(k) => { k.wipe(); assert false }
+        .Err(e) => assert e == Error.BadMpint
+    }
+    match (try decode_mpint_private_key(enc_hex_bytes("0000000180"))) {
+        .Ok(k) => { k.wipe(); assert false }
+        .Err(e) => assert e == Error.BadMpint
+    }
+    match (try decode_mpint_private_key(enc_hex_bytes("00000002007f"))) {
+        .Ok(k) => { k.wipe(); assert false }
+        .Err(e) => assert e == Error.BadMpint
+    }
+}
+
+test "49-byte positive integers without leading 0x00 are rejected without trapping" {
+    // 49-byte positive integer with b0 = 0x01 (exceeds 48-byte P-384 scalar width)
+    // SSH (mpint r, mpint s): r = 49 bytes starting with 0x01, s = 0x01
+    let bad_ssh = std.bytes.Bytes.with_capacity(64)
+    bad_ssh.push_u32_be(49)
+    bad_ssh.push_byte(0x01)
+    for _ in 0..48 { bad_ssh.push_byte(0x00) }
+    bad_ssh.push_u32_be(1)
+    bad_ssh.push_byte(0x01)
+    assert (try parse_ssh_rs(bad_ssh.view_of())).err() == .Some(Error.BadSignature)
+
+    // ASN.1 DER SEQUENCE { INTEGER (49 bytes, b0=0x01), INTEGER (1 byte, 0x01) }
+    let bad_der = std.bytes.Bytes.with_capacity(64)
+    bad_der.push_byte(0x30)
+    bad_der.push_byte(54) // (2 + 49) + (2 + 1)
+    bad_der.push_byte(0x02)
+    bad_der.push_byte(49)
+    bad_der.push_byte(0x01)
+    for _ in 0..48 { bad_der.push_byte(0x00) }
+    bad_der.push_byte(0x02)
+    bad_der.push_byte(1)
+    bad_der.push_byte(0x01)
+    assert (try parse_der_signature(bad_der.view_of())).err() == .Some(Error.BadSignature)
+}
+
+test "seeded property: DER <-> SSH mpint round trip and parser never traps" (seed: u64) {
+    let s1: [u8; 8] = [
+        (seed >> 56).to_u8(), (seed >> 48).to_u8(), (seed >> 40).to_u8(), (seed >> 32).to_u8(),
+        (seed >> 24).to_u8(), (seed >> 16).to_u8(), (seed >> 8).to_u8(), seed.to_u8(),
+    ]
+    let s2: [u8; 8] = [
+        s1[0] ^ 0x11, s1[1] ^ 0x22, s1[2] ^ 0x33, s1[3] ^ 0x44,
+        s1[4] ^ 0x55, s1[5] ^ 0x66, s1[6] ^ 0x77, s1[7] ^ 0x88,
+    ]
+    let r = std.crypto.sha384(s1)
+    let s = std.crypto.sha384(s2)
+    // Vary leading zero count based on seed to exercise short and full-width encodings.
+    let z_r = seed % 6
+    let z_s = (seed / 7) % 6
+    for i in 0..z_r { r[i] = 0 }
+    for i in 0..z_s { s[i] = 0 }
+    if !scalar_valid(r) {
+        r[0] = 0
+        r[47] = 1
+    }
+    if !scalar_valid(s) {
+        s[0] = 0
+        s[47] = 1
+    }
+
+    let der = encode_der_signature(r, s)?
+    let ssh = der_to_ssh_rs(der)?
+    let der2 = ssh_rs_to_der(ssh)?
+    assert der == der2
+    let raw = parse_ssh_rs(ssh)?
+    assert raw.r == r && raw.s == s
+
+    // Arbitrary bytes fed to every parser must return cleanly without trapping.
+    let junk = std.crypto.sha384(der)
+    let _ = try parse_der_signature(junk)
+    let _ = try parse_ssh_rs(junk)
+    let _ = try decode_ssh_public_key(junk)
+    let _ = try decode_ssh_signature(junk)
+    match (try decode_mpint_private_key(junk)) {
+        .Ok(k) => k.wipe()
+        .Err(_) => ()
+    }
+    let _ = point_valid(junk)
+}

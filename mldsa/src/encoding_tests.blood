@@ -1,0 +1,76 @@
+namespace mldsa
+
+test "pack_bits and unpack_bits round-trip for every FIPS 204 bit width" (seed: u64) {
+    let s = seed + 17
+    for bits in [3u64, 4, 6, 10, 13, 18, 20] {
+        let mask = ((1u64 << bits) - 1).to_u32()
+        let poly = POLY_ZERO
+        for i in 0..N {
+            s = test_lcg(s)
+            poly[i] = (s.to_u32()) & mask
+        }
+        let buf: Vec<u8> = Vec.filled(32 * bits, 0u8)
+        pack_bits(bits, poly, mut buf)
+        assert unpack_bits(bits, buf) == poly
+    }
+}
+
+test "bit_pack_poly and bit_unpack_poly_checked round-trip and flag out-of-range" (seed: u64) {
+    let s = seed + 99
+    // eta = 2 (3 bits, max_val = 4)
+    let poly = POLY_ZERO
+    for i in 0..N {
+        s = test_lcg(s)
+        let v = (s % 5).to_i32() - 2i32 // in [-2, 2]
+        poly[i] = fq_from_i32(v)
+    }
+    let buf: [u8; 96] = [0u8; 96]
+    bit_pack_poly(3, 2, poly, mut buf)
+    let (decoded, bad) = bit_unpack_poly_checked(3, 2, 4, buf)
+    assert bad == 0 && decoded == poly
+
+    // Corrupt first 3-bit slot to value 5 (> 2*eta = 4)
+    buf[0] = (buf[0] & 0xf8u8) | 5u8
+    let (_, bad2) = bit_unpack_poly_checked(3, 2, 4, buf)
+    assert bad2 == 1
+}
+
+test "hint_bit_pack and hint_bit_unpack round-trip and reject malformed encodings" {
+    let k: u64 = 8
+    let omega: u64 = 75
+    let h: [[u8; 256]; 8] = [[0u8; 256]; 8]
+    h[0][3] = 1u8
+    h[0][200] = 1u8
+    h[3][0] = 1u8
+    h[7][255] = 1u8
+    let enc: [u8; 83] = [0u8; 83]
+    hint_bit_pack(k, omega, h, mut enc)
+    let .Some(dec) = hint_bit_unpack(k, omega, enc) else { assert false; return }
+    assert dec == h
+
+    // Non-zero trailing padding byte -> rejected
+    let bad_pad = enc
+    bad_pad[omega - 1] = 1u8
+    assert hint_bit_unpack(k, omega, bad_pad).is_none()
+
+    // Non-increasing indices within poly 0 (swap 3 and 200) -> rejected
+    let bad_order = enc
+    bad_order[0] = 200u8
+    bad_order[1] = 3u8
+    assert hint_bit_unpack(k, omega, bad_order).is_none()
+
+    // Duplicate index within poly 0 -> rejected
+    let bad_dup = enc
+    bad_dup[1] = 3u8
+    assert hint_bit_unpack(k, omega, bad_dup).is_none()
+
+    // Counter exceeds omega -> rejected
+    let bad_omega = enc
+    bad_omega[omega + k - 1] = (omega + 1).to_u8()
+    assert hint_bit_unpack(k, omega, bad_omega).is_none()
+
+    // Non-monotonic counters -> rejected
+    let bad_mono = enc
+    bad_mono[omega + 1] = 1u8
+    assert hint_bit_unpack(k, omega, bad_mono).is_none()
+}

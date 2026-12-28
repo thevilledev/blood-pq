@@ -1,0 +1,420 @@
+/// Internal ML-DSA algorithms (FIPS 204 §6, Algorithms 6, 7 and 8) plus
+/// parameter definitions and secret-key encoding/decoding.
+namespace mldsa
+
+/// Parameters for one ML-DSA size (FIPS 204 Table 1 and Table 2).
+priv struct Params {
+    k: u64
+    l: u64
+    eta: u64
+    eta_bits: u64       // bitlen(2 * eta): 3 for eta=2, 4 for eta=4
+    tau: u64
+    beta: u64           // tau * eta
+    gamma1: u64         // 2^17 or 2^19
+    z_bits: u64         // bitlen(2 * gamma1 - 1): 18 or 20
+    gamma2: u64         // (q - 1)/88 or (q - 1)/32
+    w1_bits: u64        // bitlen((q - 1)/(2*gamma2) - 1): 6 or 4
+    omega: u64          // max number of 1s in hint h
+    c_tilde_len: u64    // lambda / 4: 32, 48, or 64 bytes
+}
+
+priv fn sk_len(p: Params) -> u64 {
+    32 + 32 + 64 + 32 * p.eta_bits * (p.l + p.k) + 416 * p.k
+}
+
+priv fn pk_len(p: Params) -> u64 {
+    32 + 320 * p.k
+}
+
+priv fn sig_len(p: Params) -> u64 {
+    p.c_tilde_len + 32 * p.z_bits * p.l + p.omega + p.k
+}
+
+/// Decoded secret key components (FIPS 204 Algorithm 25).
+priv struct DecodedSk {
+    rho: [u8; 32]
+    k_seed: [u8; 32]
+    tr: [u8; 64]
+    s1: [[u32; 256]; 7]
+    s2: [[u32; 256]; 8]
+    t0: [[u32; 256]; 8]
+}
+
+priv fn wipe_poly_vec7(mut v: [[u32; 256]; 7]) {
+    for i in 0..7 { std.mem.volatile_zero_slice(mut v[i]) }
+}
+
+priv fn wipe_poly_vec8(mut v: [[u32; 256]; 8]) {
+    for i in 0..8 { std.mem.volatile_zero_slice(mut v[i]) }
+}
+
+priv fn wipe_i32_vec8(mut v: [[i32; 256]; 8]) {
+    for i in 0..8 { std.mem.volatile_zero_slice(mut v[i]) }
+}
+
+priv fn wipe_decoded_sk(mut sk: DecodedSk) {
+    std.mem.volatile_zero_slice(mut sk.rho)
+    std.mem.volatile_zero_slice(mut sk.k_seed)
+    std.mem.volatile_zero_slice(mut sk.tr)
+    wipe_poly_vec7(mut sk.s1)
+    wipe_poly_vec8(mut sk.s2)
+    wipe_poly_vec8(mut sk.t0)
+}
+
+/// Algorithm 24 (`skEncode`): encodes `(rho, K, tr, s1, s2, t0)` into `sk`.
+priv fn sk_encode(
+    p: Params,
+    rho: [u8; 32],
+    k_seed: [u8; 32],
+    tr: [u8; 64],
+    s1: [[u32; 256]; 7],
+    s2: [[u32; 256]; 8],
+    t0: [[i32; 256]; 8],
+    mut sk: [u8],
+) requires sk.len == sk_len(p) {
+    copy_bytes(mut sk[0..32], rho)
+    copy_bytes(mut sk[32..64], k_seed)
+    copy_bytes(mut sk[64..128], tr)
+    let pos: u64 = 128
+    let s_stride = 32 * p.eta_bits
+    for i in 0..p.l {
+        bit_pack_poly(p.eta_bits, p.eta, s1[i], mut sk[pos..pos + s_stride])
+        pos += s_stride
+    }
+    for i in 0..p.k {
+        bit_pack_poly(p.eta_bits, p.eta, s2[i], mut sk[pos..pos + s_stride])
+        pos += s_stride
+    }
+    for i in 0..p.k {
+        bit_pack_signed(13, 4096i32, t0[i], mut sk[pos..pos + 416])
+        pos += 416
+    }
+}
+
+/// Algorithm 25 (`skDecode`): decodes `sk` and checks that every coefficient of
+/// `s1` and `s2` lies in `[-eta, eta]`. Fails with `.BadSecretKey` otherwise.
+priv fn sk_decode(p: Params, sk: [u8]) -> DecodedSk fails { Error } {
+    if sk.len() != sk_len(p) { fail Error.BadSecretKey }
+    let rho: [u8; 32] = [0u8; 32]
+    let k_seed: [u8; 32] = [0u8; 32]
+    let tr: [u8; 64] = [0u8; 64]
+    copy_bytes(mut rho, sk[0..32])
+    copy_bytes(mut k_seed, sk[32..64])
+    copy_bytes(mut tr, sk[64..128])
+
+    let s1: [[u32; 256]; 7] = [POLY_ZERO; 7]
+    let s2: [[u32; 256]; 8] = [POLY_ZERO; 8]
+    let t0: [[u32; 256]; 8] = [POLY_ZERO; 8]
+
+    let pos: u64 = 128
+    let s_stride = 32 * p.eta_bits
+    let max_s = 2 * p.eta
+    let bad: u64 = 0
+    for i in 0..p.l {
+        let (poly, poly_bad) = bit_unpack_poly_checked(p.eta_bits, p.eta, max_s, sk[pos..pos + s_stride])
+        s1[i] = poly
+        std.mem.volatile_zero_slice(mut poly)
+        bad |= poly_bad
+        pos += s_stride
+    }
+    for i in 0..p.k {
+        let (poly, poly_bad) = bit_unpack_poly_checked(p.eta_bits, p.eta, max_s, sk[pos..pos + s_stride])
+        s2[i] = poly
+        std.mem.volatile_zero_slice(mut poly)
+        bad |= poly_bad
+        pos += s_stride
+    }
+    for i in 0..p.k {
+        let (poly, _) = bit_unpack_poly_checked(13, 4096, 8191, sk[pos..pos + 416])
+        t0[i] = poly
+        std.mem.volatile_zero_slice(mut poly)
+        pos += 416
+    }
+
+    let decoded = DecodedSk { rho, k_seed, tr, s1, s2, t0 }
+    if bad != 0 {
+        wipe_decoded_sk(mut decoded)
+        fail Error.BadSecretKey
+    }
+    decoded
+}
+
+/// Algorithm 6 (`ML-DSA.KeyGen_internal`): derives `(pk, sk)` from 32-byte `xi`.
+priv fn keygen_internal(p: Params, xi: [u8; 32], mut pk: [u8], mut sk: [u8])
+    requires pk.len == pk_len(p) && sk.len == sk_len(p) {
+    let expanded: [u8; 128] = [0u8; 128]
+    let xof = std.crypto.Shake256.new()
+    xof.update(xi)
+    xof.update([p.k.to_u8(), p.l.to_u8()])
+    xof.squeeze(mut expanded)
+    xof.wipe()
+
+    let rho: [u8; 32] = [0u8; 32]
+    let rho_prime: [u8; 64] = [0u8; 64]
+    let k_seed: [u8; 32] = [0u8; 32]
+    copy_bytes(mut rho, expanded[0..32])
+    copy_bytes(mut rho_prime, expanded[32..96])
+    copy_bytes(mut k_seed, expanded[96..128])
+    std.mem.volatile_zero_slice(mut expanded)
+
+    let a_hat = expand_a(p.k, p.l, rho)
+    let (s1, s2) = expand_s(p, rho_prime)
+    std.mem.volatile_zero_slice(mut rho_prime)
+
+    let s1_hat = s1
+    for j in 0..p.l { ntt(mut s1_hat[j]) }
+
+    let t1: [[u32; 256]; 8] = [POLY_ZERO; 8]
+    let t0: [[i32; 256]; 8] = [[0i32; 256]; 8]
+    for i in 0..p.k {
+        let acc = POLY_ZERO
+        for j in 0..p.l {
+            poly_add(mut acc, multiply_ntt(a_hat[i][j], s1_hat[j]))
+        }
+        ntt_inverse(mut acc)
+        poly_add(mut acc, s2[i])
+        for n in 0..N {
+            let (hi, lo) = power2round(acc[n])
+            t1[i][n] = hi
+            t0[i][n] = lo
+        }
+        std.mem.volatile_zero_slice(mut acc)
+    }
+
+    pk_encode(p.k, rho, t1, mut pk)
+
+    let tr: [u8; 64] = [0u8; 64]
+    std.crypto.shake256_into(pk, mut tr)
+
+    sk_encode(p, rho, k_seed, tr, s1, s2, t0, mut sk)
+
+    std.mem.volatile_zero_slice(mut k_seed)
+    wipe_poly_vec7(mut s1)
+    wipe_poly_vec7(mut s1_hat)
+    wipe_poly_vec8(mut s2)
+    wipe_i32_vec8(mut t0)
+}
+
+/// Computes `mu = H(tr || 0x00 || len(ctx) || ctx || M, 64)` for pure ML-DSA
+/// (FIPS 204 Algorithm 2 / Algorithm 3).
+priv fn compute_mu_pure(tr: [u8; 64], message: [u8], context: [u8]) -> [u8; 64]
+    requires context.len <= 255 {
+    let mu: [u8; 64] = [0u8; 64]
+    let xof = std.crypto.Shake256.new()
+    xof.update(tr)
+    xof.update([0u8, context.len().to_u8()])
+    xof.update(context)
+    xof.update(message)
+    xof.squeeze(mut mu)
+    xof.wipe()
+    mu
+}
+
+/// Algorithm 7 (`ML-DSA.Sign_internal`) given already-computed `mu` and `rnd`.
+///
+/// Every rejection iteration evaluates all four rejection conditions (`z`, `r0`,
+/// `ct0`, and hint count) without short-circuiting so the reason for a
+/// rejection does not leak through early exits on secret data, and wipes `y`,
+/// `z`, `cs1`, `cs2`, `ct0`, `r0` and `w` on every rejected attempt.
+priv fn sign_internal_mu(
+    p: Params,
+    sk_bytes: [u8],
+    mu: [u8; 64],
+    rnd: [u8; 32],
+    mut sig: [u8],
+) fails { Error } {
+    let sk = sk_decode(p, sk_bytes)?
+    defer wipe_decoded_sk(mut sk)
+
+    let a_hat = expand_a(p.k, p.l, sk.rho)
+    let s1_hat = sk.s1
+    let s2_hat = sk.s2
+    let t0_hat = sk.t0
+    defer wipe_poly_vec7(mut s1_hat)
+    defer wipe_poly_vec8(mut s2_hat)
+    defer wipe_poly_vec8(mut t0_hat)
+    for j in 0..p.l { ntt(mut s1_hat[j]) }
+    for i in 0..p.k {
+        ntt(mut s2_hat[i])
+        ntt(mut t0_hat[i])
+    }
+
+    // rho'' = H(K || rnd || mu, 64)
+    let rho_pp: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero_slice(mut rho_pp)
+    let xof_r = std.crypto.Shake256.new()
+    xof_r.update(sk.k_seed)
+    xof_r.update(rnd)
+    xof_r.update(mu)
+    xof_r.squeeze(mut rho_pp)
+    xof_r.wipe()
+
+    let w1_bytes_buf: [u8; 1024] = [0u8; 1024] // max 32 * 4 * 8 = 1024 (65/87), 32 * 6 * 4 = 768 (44)
+    let w1_byte_len = 32 * p.w1_bits * p.k
+    let c_tilde_buf: [u8; 64] = [0u8; 64]
+
+    let kappa: u64 = 0
+    let done = false
+    while !done {
+        if kappa + p.l > 65535 { fail Error.SigningExhausted }
+        let y = expand_mask(p, rho_pp, kappa)
+        let y_hat = y
+        for j in 0..p.l { ntt(mut y_hat[j]) }
+
+        let w: [[u32; 256]; 8] = [POLY_ZERO; 8]
+        let w1: [[u32; 256]; 8] = [POLY_ZERO; 8]
+        for i in 0..p.k {
+            for j in 0..p.l {
+                poly_add(mut w[i], multiply_ntt(a_hat[i][j], y_hat[j]))
+            }
+            ntt_inverse(mut w[i])
+            for n in 0..N { w1[i][n] = high_bits(w[i][n], p.gamma2) }
+        }
+        wipe_poly_vec7(mut y_hat)
+
+        w1_encode(p, w1, mut w1_bytes_buf[0..w1_byte_len])
+        let xof_c = std.crypto.Shake256.new()
+        xof_c.update(mu)
+        xof_c.update(w1_bytes_buf[0..w1_byte_len])
+        xof_c.squeeze(mut c_tilde_buf[0..p.c_tilde_len])
+        xof_c.wipe()
+
+        let c_hat = sample_in_ball(p.tau, c_tilde_buf[0..p.c_tilde_len])
+        ntt(mut c_hat)
+
+        // Compute z = y + NTT^-1(c_hat * s1_hat) directly into z[j] and check ||z||_inf < gamma1 - beta.
+        let z: [[u32; 256]; 7] = [POLY_ZERO; 7]
+        let z_bad: u64 = 0
+        for j in 0..p.l {
+            let cs1 = multiply_ntt(c_hat, s1_hat[j])
+            ntt_inverse(mut cs1)
+            z[j] = y[j]
+            poly_add(mut z[j], cs1)
+            z_bad |= poly_check_norm(z[j], p.gamma1 - p.beta)
+            std.mem.volatile_zero_slice(mut cs1)
+        }
+
+        // Compute w - cs2, check ||LowBits(w - cs2)||_inf < gamma2 - beta,
+        // compute ct0, check ||ct0||_inf < gamma2, and compute MakeHint(-ct0, w - cs2 + ct0)
+        // unconditionally (no short-circuiting between rejection checks).
+        let r0_bad: u64 = 0
+        let ct0_bad: u64 = 0
+        let h: [[u8; 256]; 8] = [[0u8; 256]; 8]
+        let h_count: u64 = 0
+        for i in 0..p.k {
+            let cs2 = multiply_ntt(c_hat, s2_hat[i])
+            ntt_inverse(mut cs2)
+            let w_minus_cs2 = w[i]
+            poly_sub(mut w_minus_cs2, cs2)
+            for n in 0..N {
+                let r0_n = low_bits(w_minus_cs2[n], p.gamma2)
+                r0_bad |= ct_ge_u64(ct_abs_i32(r0_n).to_u64(), p.gamma2 - p.beta)
+            }
+
+            let ct0 = multiply_ntt(c_hat, t0_hat[i])
+            ntt_inverse(mut ct0)
+            ct0_bad |= poly_check_norm(ct0, p.gamma2)
+
+            let neg_ct0 = poly_neg(ct0)
+            let w_minus_cs2_plus_ct0 = w_minus_cs2
+            poly_add(mut w_minus_cs2_plus_ct0, ct0)
+            for n in 0..N {
+                let bit = make_hint(neg_ct0[n], w_minus_cs2_plus_ct0[n], p.gamma2)
+                h[i][n] = bit
+                h_count += bit.to_u64()
+            }
+
+            std.mem.volatile_zero_slice(mut cs2)
+            std.mem.volatile_zero_slice(mut w_minus_cs2)
+            std.mem.volatile_zero_slice(mut ct0)
+            std.mem.volatile_zero_slice(mut neg_ct0)
+            std.mem.volatile_zero_slice(mut w_minus_cs2_plus_ct0)
+        }
+        let h_bad = ct_ge_u64(h_count, p.omega + 1)
+
+        // Single combined rejection decision.
+        let reject = z_bad | r0_bad | ct0_bad | h_bad
+        wipe_poly_vec7(mut y)
+        wipe_poly_vec8(mut w)
+
+        if reject != 0 {
+            wipe_poly_vec7(mut z)
+            for i in 0..p.k { std.mem.volatile_zero_slice(mut h[i]) }
+            kappa += p.l
+        } else {
+            // Algorithm 26 (`sigEncode`): c_tilde || z || h
+            copy_bytes(mut sig[0..p.c_tilde_len], c_tilde_buf[0..p.c_tilde_len])
+            let pos = p.c_tilde_len
+            let z_stride = 32 * p.z_bits
+            for j in 0..p.l {
+                bit_pack_poly(p.z_bits, p.gamma1, z[j], mut sig[pos..pos + z_stride])
+                pos += z_stride
+            }
+            hint_bit_pack(p.k, p.omega, h, mut sig[pos..pos + p.omega + p.k])
+            wipe_poly_vec7(mut z)
+            done = true
+        }
+    }
+}
+
+/// Algorithm 8 (`ML-DSA.Verify_internal`) given `pk`, `mu`, and `sig`.
+priv fn verify_internal_mu(p: Params, pk: [u8], mu: [u8; 64], sig: [u8]) fails { Error } {
+    if pk.len() != pk_len(p) { fail Error.BadPublicKey }
+    if sig.len() != sig_len(p) { fail Error.BadSignature }
+
+    let (rho, t1) = pk_decode(p.k, pk)
+
+    // Algorithm 27 (`sigDecode`): c_tilde || z || h
+    let c_tilde = sig[0..p.c_tilde_len]
+    let pos = p.c_tilde_len
+    let z_stride = 32 * p.z_bits
+    let z: [[u32; 256]; 7] = [POLY_ZERO; 7]
+    let z_bad: u64 = 0
+    for j in 0..p.l {
+        let (poly, _) = bit_unpack_poly_checked(p.z_bits, p.gamma1, (1u64 << p.z_bits) - 1, sig[pos..pos + z_stride])
+        z_bad |= poly_check_norm(poly, p.gamma1 - p.beta)
+        z[j] = poly
+        pos += z_stride
+    }
+    if z_bad != 0 { fail Error.BadSignature }
+
+    let h = hint_bit_unpack(p.k, p.omega, sig[pos..pos + p.omega + p.k]) ?? fail Error.BadSignature
+
+    let a_hat = expand_a(p.k, p.l, rho)
+    let c_hat = sample_in_ball(p.tau, c_tilde)
+    ntt(mut c_hat)
+
+    let z_hat = z
+    for j in 0..p.l { ntt(mut z_hat[j]) }
+
+    let w1_prime: [[u32; 256]; 8] = [POLY_ZERO; 8]
+    for i in 0..p.k {
+        let acc = POLY_ZERO
+        for j in 0..p.l {
+            poly_add(mut acc, multiply_ntt(a_hat[i][j], z_hat[j]))
+        }
+        let t1_shifted = poly_shift_d(t1[i])
+        ntt(mut t1_shifted)
+        let ct1 = multiply_ntt(c_hat, t1_shifted)
+        poly_sub(mut acc, ct1)
+        ntt_inverse(mut acc)
+        for n in 0..N {
+            w1_prime[i][n] = use_hint(h[i][n], acc[n], p.gamma2)
+        }
+    }
+
+    let w1_bytes: [u8; 1024] = [0u8; 1024]
+    let w1_byte_len = 32 * p.w1_bits * p.k
+    w1_encode(p, w1_prime, mut w1_bytes[0..w1_byte_len])
+
+    let c_tilde_prime: [u8; 64] = [0u8; 64]
+    let xof = std.crypto.Shake256.new()
+    xof.update(mu)
+    xof.update(w1_bytes[0..w1_byte_len])
+    xof.squeeze(mut c_tilde_prime[0..p.c_tilde_len])
+    xof.wipe()
+
+    if !std.crypto.ct_eq(c_tilde, c_tilde_prime[0..p.c_tilde_len]) {
+        fail Error.BadSignature
+    }
+}

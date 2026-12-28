@@ -1,0 +1,531 @@
+/// SSH composite signature algorithm `ssh-mldsa87-p384`
+/// (`draft-ietf-sshm-composite-sigs-04` §4.1–§4.2).
+///
+/// Combines FIPS 204 ML-DSA-87 (`mldsa`) and NIST P-384 ECDSA with SHA-384
+/// (`p384`, RFC 6979 deterministic nonces). Component keys are generated
+/// exclusively for composite use (`draft-ietf-sshm-composite-sigs-04` §7;
+/// RFC 10073 §9.3) and cannot be constructed from standalone component keys.
+///
+/// Verification always checks BOTH component signatures and fails with a
+/// single `Error.InvalidSignature` without revealing which component failed.
+///
+/// No independent review has been done.
+namespace composite
+
+/// SSH algorithm / key type name (`draft-ietf-sshm-composite-sigs-04` §4.1.2.1).
+pub const SSH_KEY_TYPE: str = "ssh-mldsa87-p384"
+
+/// Composite signature domain-separation prefix (32 bytes, §4.2.1).
+pub const PREFIX: str = "CompositeAlgorithmSignatures2025"
+
+/// Composite signature label (33 bytes, §4.2.2.1; also ML-DSA-87 `ctx`).
+pub const LABEL: str = "COMPSIG-MLDSA87-ECDSA-P384-SHA512"
+
+/// Exact length of the message representative `M'` in bytes (32 + 33 + 1 + 64).
+pub const M_PRIME_LEN: u64 = 130
+
+/// ML-DSA-87 public key size in bytes (FIPS 204 Table 2).
+pub const MLDSA_PK_LEN: u64 = 2592
+
+/// ML-DSA-87 signature size in bytes (FIPS 204 Table 2, `-04` §4.2.2.2).
+pub const MLDSA_SIG_LEN: u64 = 4627
+
+/// ML-DSA-87 private seed (`xi`) size in bytes (FIPS 204 Algorithm 1).
+pub const MLDSA_SEED_LEN: u64 = 32
+
+/// P-384 uncompressed public point size in bytes (SEC 1 §2.3.3).
+pub const P384_POINT_LEN: u64 = 97
+
+/// Exact size of `composite_public_key` inner payload: `byte[2592] || string Q`.
+pub const COMPOSITE_PK_INNER_LEN: u64 = 2693
+
+/// Exact size of wire public key blob: `string "ssh-mldsa87-p384" || string composite_public_key`.
+pub const SSH_PUBLIC_KEY_LEN: u64 = 2717
+
+/// Minimum valid wire signature blob length (`20 + 4 + 4627 + 5 + 5`).
+pub const MIN_SSH_SIG_LEN: u64 = 4661
+
+/// Maximum valid wire signature blob length (`20 + 4 + 4627 + 53 + 53`).
+pub const MAX_SSH_SIG_LEN: u64 = 4757
+
+/// Minimum valid `composite_private_key` inner payload (`32 + 4 + 1`).
+pub const MIN_PRIVATE_INNER_LEN: u64 = 37
+
+/// Maximum valid `composite_private_key` inner payload (`32 + 4 + 49`).
+pub const MAX_PRIVATE_INNER_LEN: u64 = 85
+
+/// Typed errors for `ssh-mldsa87-p384` operations.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Public key blob or component public key is malformed.
+    BadPublicKey
+    /// Private key encoding is malformed or component keys do not match.
+    BadPrivateKey
+    /// Signature is malformed or failed verification. Never reveals whether
+    /// ML-DSA-87, ECDSA-P384, or wire decoding failed.
+    InvalidSignature
+    /// ML-DSA-87 signing rejection sampling hit the 16-bit nonce limit.
+    SigningExhausted
+}
+
+/// Validated `ssh-mldsa87-p384` public key (`draft-ietf-sshm-composite-sigs-04` §4.1.2.1).
+///
+/// Always holds a 2592-byte ML-DSA-87 public key and a validated 97-byte
+/// uncompressed P-384 point `Q`.
+pub struct PublicKey {
+    priv mldsa_pk: Vec<u8>
+    priv p384_pk: [u8; 97]
+}
+
+impl Eq for PublicKey {
+    pub fn eq(a: PublicKey, b: PublicKey) -> bool {
+        if a.mldsa_pk.len() != b.mldsa_pk.len() {
+            return false
+        }
+        let diff: u8 = 0
+        for i in 0..a.mldsa_pk.len() {
+            diff = diff | (a.mldsa_pk[i] ^ b.mldsa_pk[i])
+        }
+        diff == 0 && a.p384_pk == b.p384_pk
+    }
+}
+
+/// Linear `ssh-mldsa87-p384` private key (`draft-ietf-sshm-composite-sigs-04` §4.1.4).
+///
+/// Component secrets are owned exclusively by this composite key and must be
+/// wiped with [[PrivateKey.wipe]]. `Show` is redacted to `<REDACTED>`.
+pub linear struct PrivateKey {
+    priv mldsa_seed: std.crypto.Secret<[u8; 32]>
+    priv p384_sk: p384.PrivateKey
+    priv pk: PublicKey
+}
+
+/// Wipes both component secrets (`mldsa_seed` and `p384_sk`).
+pub fn PrivateKey.wipe(move sk: PrivateKey) {
+    let PrivateKey { mldsa_seed, p384_sk, pk: _ } = sk
+    mldsa_seed.wipe()
+    p384_sk.wipe()
+}
+
+impl std.Show for PrivateKey {
+    fn show(x: Self, mut s: str) {
+        let _ = x
+        s.push("<REDACTED>")
+    }
+}
+
+impl Eq for PrivateKey {
+    pub fn eq(a: PrivateKey, b: PrivateKey) -> bool {
+        let a_seed = a.mldsa_seed.expose_bytes()
+        let b_seed = b.mldsa_seed.expose_bytes()
+        let a_d = a.p384_sk.to_bytes()
+        defer std.mem.volatile_zero(mut a_d)
+        let b_d = b.p384_sk.to_bytes()
+        defer std.mem.volatile_zero(mut b_d)
+        let eq_seed = std.crypto.ct_eq(a_seed, b_seed)
+        let eq_d = std.crypto.ct_eq_fixed(a_d, b_d)
+        ((if eq_seed { 1u8 } else { 0u8 }) & (if eq_d { 1u8 } else { 0u8 })) == 1
+    }
+}
+
+/// Generates a fresh `ssh-mldsa87-p384` key pair from `std.sys.Random`
+/// (`draft-ietf-sshm-composite-sigs-04` §4.1.2).
+///
+/// Both component keys are freshly generated and never shared with standalone keys.
+pub fn generate() -> PrivateKey needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let mldsa_kp = mldsa.keygen(.Mldsa87)?
+    defer mldsa_kp.wipe()
+    let seed_copy: [u8; 32] = [0u8; 32]
+    let src_seed = mldsa_kp.seed.expose_bytes()
+    for i in 0..32 { seed_copy[i] = src_seed[i] }
+    let mldsa_pk = copy_vec(mldsa_kp.public_key)
+    let mldsa_seed = std.crypto.Secret.from_mut(mut seed_copy)
+
+    let p384_sk = match (try p384.generate_private_key()) {
+        .Ok(k) => k
+        .Err(e) => {
+            mldsa_seed.wipe()
+            fail e
+        }
+    }
+    let p384_pk = match (try p384.public_key(p384_sk)) {
+        .Ok(q) => q
+        .Err(_) => {
+            mldsa_seed.wipe()
+            p384_sk.wipe()
+            fail Error.BadPrivateKey
+        }
+    }
+    PrivateKey {
+        mldsa_seed: mldsa_seed,
+        p384_sk: p384_sk,
+        pk: PublicKey { mldsa_pk: mldsa_pk, p384_pk: p384_pk },
+    }
+}
+
+/// Returns a copy of the public key corresponding to `sk`.
+pub fn PrivateKey.public_key(sk: PrivateKey) -> PublicKey {
+    PublicKey {
+        mldsa_pk: copy_vec(sk.pk.mldsa_pk),
+        p384_pk: sk.pk.p384_pk,
+    }
+}
+
+/// Returns the 2592-byte ML-DSA-87 public key component.
+pub fn PublicKey.mldsa_bytes(pk: PublicKey) -> Vec<u8> {
+    copy_vec(pk.mldsa_pk)
+}
+
+/// Returns the 97-byte uncompressed P-384 public point `Q`.
+pub fn PublicKey.p384_bytes(pk: PublicKey) -> [u8; 97] {
+    pk.p384_pk
+}
+
+/// Encodes `composite_public_key` inner bytes (2693 bytes):
+/// `byte[2592] mldsa_pk || string Q` (`draft-ietf-sshm-composite-sigs-04` §4.1.2.1).
+pub fn PublicKey.encode_inner(pk: PublicKey) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(COMPOSITE_PK_INNER_LEN)
+    out.push_bytes(pk.mldsa_pk)
+    out.push_u32_be(P384_POINT_LEN.to_u32())
+    out.push_bytes(pk.p384_pk)
+    copy_vec(out.view_of())
+}
+
+/// Encodes the full SSH wire public key blob (2717 bytes):
+/// `string "ssh-mldsa87-p384" || string composite_public_key`
+/// (`draft-ietf-sshm-composite-sigs-04` §4.1.3).
+pub fn PublicKey.encode(pk: PublicKey) -> Vec<u8> {
+    let inner = pk.encode_inner()
+    let out = std.bytes.Bytes.with_capacity(SSH_PUBLIC_KEY_LEN)
+    push_ssh_str(mut out, SSH_KEY_TYPE)
+    push_ssh_bytes(mut out, inner)
+    copy_vec(out.view_of())
+}
+
+/// Decodes and validates the 2693-byte `composite_public_key` inner payload:
+/// `byte[2592] mldsa_pk || string Q` (`draft-ietf-sshm-composite-sigs-04` §4.1.2.1).
+///
+/// Validates that `Q` is a 97-byte uncompressed P-384 point on the curve.
+pub fn decode_public_key_inner(inner: [u8]) -> PublicKey fails { Error } {
+    if inner.len() != COMPOSITE_PK_INNER_LEN {
+        fail Error.BadPublicKey
+    }
+    let mldsa_slice = inner[0..MLDSA_PK_LEN]
+    if (try mldsa.check_public_key(.Mldsa87, mldsa_slice)).is_err() {
+        fail Error.BadPublicKey
+    }
+    let pos: u64 = MLDSA_PK_LEN
+    let q_slice = read_ssh_slice(inner, mut pos, Error.BadPublicKey)?
+    if pos != inner.len() {
+        fail Error.BadPublicKey
+    }
+    let q = match (try p384.public_key_from_bytes(q_slice)) {
+        .Ok(pt) => pt
+        .Err(_) => fail Error.BadPublicKey
+    }
+    PublicKey {
+        mldsa_pk: copy_vec(mldsa_slice),
+        p384_pk: q,
+    }
+}
+
+/// Decodes and validates the 2717-byte SSH wire public key blob:
+/// `string "ssh-mldsa87-p384" || string composite_public_key`
+/// (`draft-ietf-sshm-composite-sigs-04` §4.1.3).
+pub fn decode_public_key(blob: [u8]) -> PublicKey fails { Error } {
+    if blob.len() != SSH_PUBLIC_KEY_LEN {
+        fail Error.BadPublicKey
+    }
+    let pos: u64 = 0
+    let alg = read_ssh_slice(blob, mut pos, Error.BadPublicKey)?
+    if !bytes_eq(alg, std.bytes.of_str(SSH_KEY_TYPE)) {
+        fail Error.BadPublicKey
+    }
+    let inner = read_ssh_slice(blob, mut pos, Error.BadPublicKey)?
+    if pos != blob.len() {
+        fail Error.BadPublicKey
+    }
+    decode_public_key_inner(inner)?
+}
+
+/// Encodes `composite_private_key` inner bytes (`draft-ietf-sshm-composite-sigs-04` §4.1.4):
+/// `byte[32] mldsa_seed || mpint d`, wrapped in `std.crypto.Secret`.
+pub fn PrivateKey.encode_inner(sk: PrivateKey) -> std.crypto.Secret<Vec<u8>> fails { Error } {
+    let mpint_secret = match (try p384.encode_mpint_private_key(sk.p384_sk)) {
+        .Ok(v) => v
+        .Err(_) => fail Error.BadPrivateKey
+    }
+    defer mpint_secret.wipe()
+    let mpint_d = mpint_secret.expose_bytes()
+    let out = Vec.with_capacity<u8>(MLDSA_SEED_LEN + mpint_d.len())
+    let seed = sk.mldsa_seed.expose_bytes()
+    for i in 0..MLDSA_SEED_LEN {
+        out.push(seed[i])
+    }
+    for i in 0..mpint_d.len() {
+        out.push(mpint_d[i])
+    }
+    std.crypto.Secret.new(move out)
+}
+
+/// Encodes the full agent wire private key record (`draft-ietf-sshm-composite-sigs-04` §4.1.4):
+/// `string "ssh-mldsa87-p384" || string composite_public_key || string composite_private_key`,
+/// wrapped in `std.crypto.Secret`.
+pub fn PrivateKey.encode_agent_record(sk: PrivateKey) -> std.crypto.Secret<Vec<u8>> fails { Error } {
+    let pub_inner = sk.pk.encode_inner()
+    let priv_secret = sk.encode_inner()?
+    defer priv_secret.wipe()
+    let priv_inner = priv_secret.expose_bytes()
+
+    let out = std.bytes.Bytes.with_capacity(20 + 4 + pub_inner.len() + 4 + priv_inner.len())
+    push_ssh_str(mut out, SSH_KEY_TYPE)
+    push_ssh_bytes(mut out, pub_inner)
+    push_ssh_bytes(mut out, priv_inner)
+    let vec = out.into_vec()
+    std.crypto.Secret.new(move vec)
+}
+
+/// Decodes and validates a composite private key from its inner `composite_public_key`
+/// and `composite_private_key` payloads (`draft-ietf-sshm-composite-sigs-04` §4.1.4, `KEY-6`).
+///
+/// Validates:
+/// - `public_inner` is a valid 2693-byte composite public key (including P-384 `Q` on curve).
+/// - `private_inner` is `byte[32] mldsa_seed || mpint d` with canonical `mpint d` and no trailing bytes.
+/// - `d` is in `[1, n-1]` and `d * G == Q`.
+/// - `ML-DSA-87.KeyGen_internal(mldsa_seed).pk == mldsa_pk`.
+pub fn decode_private_key(public_inner: [u8], private_inner: [u8]) -> PrivateKey fails { Error } {
+    let pk = match (try decode_public_key_inner(public_inner)) {
+        .Ok(p) => p
+        .Err(_) => fail Error.BadPrivateKey
+    }
+    if private_inner.len() < MIN_PRIVATE_INNER_LEN || private_inner.len() > MAX_PRIVATE_INNER_LEN {
+        fail Error.BadPrivateKey
+    }
+
+    let seed_buf: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero_slice(mut seed_buf)
+    for i in 0..32 {
+        seed_buf[i] = private_inner[i]
+    }
+
+    let mpint_slice = private_inner[32..private_inner.len()]
+    let p384_sk = match (try p384.decode_mpint_private_key(mpint_slice)) {
+        .Ok(k) => k
+        .Err(_) => fail Error.BadPrivateKey
+    }
+    if (try p384.validate_keypair(p384_sk, pk.p384_pk)).is_err() {
+        p384_sk.wipe()
+        fail Error.BadPrivateKey
+    }
+
+    let expanded = mldsa.keygen_from_seed(.Mldsa87, seed_buf)
+    defer expanded.wipe()
+    if !bytes_eq_ct(expanded.public_key, pk.mldsa_pk) {
+        p384_sk.wipe()
+        fail Error.BadPrivateKey
+    }
+    let seed_copy: [u8; 32] = seed_buf
+    let mldsa_seed = std.crypto.Secret.from_mut(mut seed_copy)
+
+    PrivateKey {
+        mldsa_seed: mldsa_seed,
+        p384_sk: p384_sk,
+        pk: pk,
+    }
+}
+
+/// Decodes and validates a full §4.1.4 agent private key record:
+/// `string "ssh-mldsa87-p384" || string composite_public_key || string composite_private_key`.
+pub fn decode_agent_record(blob: [u8]) -> PrivateKey fails { Error } {
+    if blob.len() < 20 + 4 + COMPOSITE_PK_INNER_LEN + 4 + MIN_PRIVATE_INNER_LEN {
+        fail Error.BadPrivateKey
+    }
+    if blob.len() > 20 + 4 + COMPOSITE_PK_INNER_LEN + 4 + MAX_PRIVATE_INNER_LEN {
+        fail Error.BadPrivateKey
+    }
+    let pos: u64 = 0
+    let alg = read_ssh_slice(blob, mut pos, Error.BadPrivateKey)?
+    if !bytes_eq(alg, std.bytes.of_str(SSH_KEY_TYPE)) {
+        fail Error.BadPrivateKey
+    }
+    let pub_inner = read_ssh_slice(blob, mut pos, Error.BadPrivateKey)?
+    let priv_inner = read_ssh_slice(blob, mut pos, Error.BadPrivateKey)?
+    if pos != blob.len() {
+        fail Error.BadPrivateKey
+    }
+    decode_private_key(pub_inner, priv_inner)?
+}
+
+/// Constructs the 130-byte message representative `M'`
+/// (`draft-ietf-sshm-composite-sigs-04` §4.2.1–§4.2.2.2):
+/// `M' = Prefix (32B) || Label (33B) || 0x00 (1B) || SHA512(message) (64B)`.
+pub fn message_representative(message: [u8]) -> [u8; 130] {
+    let prefix = std.bytes.of_str(PREFIX)
+    let label = std.bytes.of_str(LABEL)
+    let digest = std.crypto.sha512(message)
+    let out: [u8; 130] = [0u8; 130]
+    for i in 0..32 {
+        out[i] = prefix[i]
+    }
+    for i in 0..33 {
+        out[32 + i] = label[i]
+    }
+    out[65] = 0x00
+    for i in 0..64 {
+        out[66 + i] = digest[i]
+    }
+    out
+}
+
+/// Signs `message` with `sk` and returns the SSH wire signature blob
+/// (`draft-ietf-sshm-composite-sigs-04` §4.2.2.2–§4.2.2.3):
+/// `string "ssh-mldsa87-p384" || string (byte[4627] mldsa_sig || mpint r || mpint s)`.
+///
+/// ML-DSA-87 signing is hedged with 32 bytes from `std.sys.Random`.
+/// ECDSA-P384 signing uses SHA-384 over `M'` with deterministic RFC 6979 nonces.
+pub fn sign(sk: PrivateKey, message: [u8]) -> Vec<u8> needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let m_prime = message_representative(message)
+    let ctx = std.bytes.of_str(LABEL)
+    let mldsa_sig = try {
+        mldsa.sign(.Mldsa87, sk.mldsa_seed, m_prime, ctx)?
+    } catch {
+        mldsa.Error.SigningExhausted => fail Error.SigningExhausted,
+        mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext => fail Error.BadPrivateKey,
+        std.os.Errno { code } => fail std.os.Errno { code: code },
+    }
+    let p384_rs = match (try p384.sign_ssh_rs(sk.p384_sk, m_prime)) {
+        .Ok(rs) => rs
+        .Err(_) => fail Error.BadPrivateKey
+    }
+    encode_wire_signature(mldsa_sig, p384_rs)
+}
+
+/// Signs `message` with explicit 32-byte ML-DSA-87 randomness `mldsa_rnd`
+/// (for deterministic known-answer tests). Outside tests, use [[sign]].
+pub fn sign_with_mldsa_randomness(
+    sk: PrivateKey,
+    message: [u8],
+    mldsa_rnd: [u8; 32],
+) -> Vec<u8> fails { Error } {
+    let m_prime = message_representative(message)
+    let ctx = std.bytes.of_str(LABEL)
+    let mldsa_sig = match (try mldsa.sign_with_randomness(.Mldsa87, sk.mldsa_seed, m_prime, ctx, mldsa_rnd)) {
+        .Ok(s) => s
+        .Err(mldsa.Error.SigningExhausted) => fail Error.SigningExhausted
+        .Err(_) => fail Error.BadPrivateKey
+    }
+    let p384_rs = match (try p384.sign_ssh_rs(sk.p384_sk, m_prime)) {
+        .Ok(rs) => rs
+        .Err(_) => fail Error.BadPrivateKey
+    }
+    encode_wire_signature(mldsa_sig, p384_rs)
+}
+
+/// Verifies an SSH wire signature blob `sig_blob` for `message` under `pk`
+/// (`draft-ietf-sshm-composite-sigs-04` §4.2.2.4.2).
+///
+/// Always executes BOTH ML-DSA-87 and ECDSA-P384 verification (no short-circuit)
+/// and succeeds ONLY if both verify. Returns `Error.InvalidSignature` for any
+/// malformed encoding, wrong algorithm label, trailing bytes, non-canonical
+/// `mpint`, or component verification failure — never revealing which part failed.
+pub fn verify(pk: PublicKey, message: [u8], sig_blob: [u8]) fails { Error } {
+    if sig_blob.len() < MIN_SSH_SIG_LEN || sig_blob.len() > MAX_SSH_SIG_LEN {
+        fail Error.InvalidSignature
+    }
+    let pos: u64 = 0
+    let alg = read_ssh_slice(sig_blob, mut pos, Error.InvalidSignature)?
+    if !bytes_eq(alg, std.bytes.of_str(SSH_KEY_TYPE)) {
+        fail Error.InvalidSignature
+    }
+    let inner = read_ssh_slice(sig_blob, mut pos, Error.InvalidSignature)?
+    if pos != sig_blob.len() {
+        fail Error.InvalidSignature
+    }
+    if inner.len() <= MLDSA_SIG_LEN {
+        fail Error.InvalidSignature
+    }
+
+    let mldsa_sig = inner[0..MLDSA_SIG_LEN]
+    let p384_rs = inner[MLDSA_SIG_LEN..inner.len()]
+    let m_prime = message_representative(message)
+    let ctx = std.bytes.of_str(LABEL)
+
+    // Evaluate BOTH components unconditionally so neither error nor early return
+    // leaks which component failed.
+    let mldsa_ok = (try mldsa.verify(.Mldsa87, pk.mldsa_pk, m_prime, mldsa_sig, ctx)).is_ok()
+    let p384_ok = (try p384.verify_ssh_rs(pk.p384_pk, m_prime, p384_rs)).is_ok()
+    if !(mldsa_ok && p384_ok) {
+        fail Error.InvalidSignature
+    }
+}
+
+/// Decodes `pk_blob` (2717 bytes) and verifies `sig_blob` for `message`.
+pub fn verify_blob(pk_blob: [u8], message: [u8], sig_blob: [u8]) fails { Error } {
+    let pk = decode_public_key(pk_blob)?
+    verify(pk, message, sig_blob)?
+}
+
+priv fn encode_wire_signature(mldsa_sig: [u8], p384_rs: [u8]) -> Vec<u8> {
+    let inner_len = mldsa_sig.len() + p384_rs.len()
+    let out = std.bytes.Bytes.with_capacity(20 + 4 + inner_len)
+    push_ssh_str(mut out, SSH_KEY_TYPE)
+    out.push_u32_be(inner_len.to_u32())
+    out.push_bytes(mldsa_sig)
+    out.push_bytes(p384_rs)
+    copy_vec(out.view_of())
+}
+
+priv fn push_ssh_str(mut out: std.bytes.Bytes, s: str) {
+    push_ssh_bytes(mut out, std.bytes.of_str(s))
+}
+
+priv fn push_ssh_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv fn read_ssh_slice(buf: [u8], mut pos: u64, err: Error) -> [u8] from { buf } fails { Error } {
+    if pos + 4 > buf.len() {
+        fail err
+    }
+    let len = read_u32_be(buf, pos)
+    pos += 4
+    if pos + len > buf.len() {
+        fail err
+    }
+    let start = pos
+    pos += len
+    buf[start..pos]
+}
+
+priv fn read_u32_be(buf: [u8], pos: u64) -> u64 {
+    (buf[pos].to_u64() << 24) |
+    (buf[pos + 1].to_u64() << 16) |
+    (buf[pos + 2].to_u64() << 8) |
+    buf[pos + 3].to_u64()
+}
+
+priv fn copy_vec(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_ct(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0
+}

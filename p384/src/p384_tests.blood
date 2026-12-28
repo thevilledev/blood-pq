@@ -1,0 +1,402 @@
+namespace p384
+
+/// Decodes an even-length ASCII hex string into bytes (test helper).
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    let n = s.len() / 2
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        let hi = hex_nibble(s.byte(i * 2))
+        let lo = hex_nibble(s.byte(i * 2 + 1))
+        out.push((hi << 4) | lo)
+    }
+    out
+}
+
+priv fn hex48(s: str) -> [u8; 48] {
+    let v = hex_bytes(s)
+    assert v.len() == 48
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0..48 { out[i] = v[i] }
+    out
+}
+
+priv fn hex97(s: str) -> [u8; 97] {
+    let v = hex_bytes(s)
+    assert v.len() == 97
+    let out: [u8; 97] = [0u8; 97]
+    for i in 0..97 { out[i] = v[i] }
+    out
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= 0x30 && b <= 0x39 { return b - 0x30 }
+    if b >= 0x61 && b <= 0x66 { return b - 0x61 + 10 }
+    if b >= 0x41 && b <= 0x46 { return b - 0x41 + 10 }
+    assert false
+    0
+}
+
+priv fn p384_order_n() -> [u8; 48] {
+    hex48("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")
+}
+
+priv fn p384_generator() -> [u8; 97] {
+    // FIPS 186-5 §D.1.2.4 / SEC 2 §2.6.1 P-384 base point G (uncompressed).
+    hex97("04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+}
+
+test "scalar validation boundary values" {
+    let zero: [u8; 48] = [0u8; 48]
+    assert !scalar_valid(zero)
+
+    let one: [u8; 48] = [0u8; 48]
+    one[47] = 1
+    assert scalar_valid(one)
+
+    let n = p384_order_n()
+    assert !scalar_valid(n)
+
+    let n_minus_1 = p384_order_n()
+    n_minus_1[47] = n_minus_1[47] - 1
+    assert scalar_valid(n_minus_1)
+
+    let n_plus_1 = p384_order_n()
+    n_plus_1[47] = n_plus_1[47] + 1
+    assert !scalar_valid(n_plus_1)
+
+    let all_ff: [u8; 48] = [0xffu8; 48]
+    assert !scalar_valid(all_ff)
+
+    // Wrong lengths rejected by private_key_from_bytes.
+    match (try private_key_from_bytes([1u8; 47])) {
+        .Ok(sk) => { sk.wipe(); assert false }
+        .Err(e) => assert e == Error.BadScalar
+    }
+    match (try private_key_from_bytes([1u8; 49])) {
+        .Ok(sk) => { sk.wipe(); assert false }
+        .Err(e) => assert e == Error.BadScalar
+    }
+    match (try private_key_from_bytes(zero)) {
+        .Ok(sk) => { sk.wipe(); assert false }
+        .Err(e) => assert e == Error.BadScalar
+    }
+    match (try private_key_from_bytes(n)) {
+        .Ok(sk) => { sk.wipe(); assert false }
+        .Err(e) => assert e == Error.BadScalar
+    }
+}
+
+test "point validation accepts G and rejects invalid encodings" {
+    let g = p384_generator()
+    assert point_valid(g)
+
+    // Infinity / empty / wrong lengths.
+    assert !point_valid([])
+    assert !point_valid([0x00u8])
+    assert !point_valid(g[0..96])
+
+    // Compressed (0x02, 0x03) and hybrid (0x06, 0x07) points refused.
+    let comp: [u8; 49] = [0u8; 49]
+    comp[0] = 0x02
+    for i in 0..48 { comp[1 + i] = g[1 + i] }
+    assert !point_valid(comp)
+    comp[0] = 0x03
+    assert !point_valid(comp)
+
+    let hybrid = g
+    hybrid[0] = 0x06
+    assert !point_valid(hybrid)
+    hybrid[0] = 0x07
+    assert !point_valid(hybrid)
+
+    // Off-curve point (flip 1 bit in Y).
+    let off_curve = g
+    off_curve[96] = off_curve[96] ^ 0x01
+    assert !point_valid(off_curve)
+
+    // X >= p (P-384 prime p = 2^384 - 2^128 - 2^96 + 2^32 - 1).
+    let x_eq_p = g
+    let p_bytes = hex48("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff")
+    for i in 0..48 { x_eq_p[1 + i] = p_bytes[i] }
+    assert !point_valid(x_eq_p)
+
+    // Y >= p.
+    let y_eq_p = g
+    for i in 0..48 { y_eq_p[49 + i] = p_bytes[i] }
+    assert !point_valid(y_eq_p)
+}
+
+test "keygen, public_key, validate_keypair, and secret redaction" {
+    provide { std.sys.Host } {
+        let sk1 = generate_private_key()?
+        defer sk1.wipe()
+        let sk2 = generate_private_key()?
+        defer sk2.wipe()
+        assert std.text.show(sk1) == "<REDACTED>"
+
+        let pk1 = public_key(sk1)?
+        let pk2 = public_key(sk2)?
+        assert point_valid(pk1)
+        assert point_valid(pk2)
+
+        validate_keypair(sk1, pk1)?
+        validate_keypair(sk2, pk2)?
+
+        let mismatch = try validate_keypair(sk1, pk2)
+        assert mismatch.err() == .Some(Error.KeyMismatch)
+
+        let bad_pt = try validate_keypair(sk1, [0x00u8])
+        assert bad_pt.err() == .Some(Error.BadPoint)
+
+        let ss1 = ecdh(sk1, pk2)?
+        defer ss1.wipe()
+        let ss2 = ecdh(sk2, pk1)?
+        defer ss2.wipe()
+        assert std.text.show(ss1) == "<REDACTED>"
+        let b1 = ss1.expose()
+        defer std.mem.volatile_zero(mut b1)
+        let b2 = ss2.expose()
+        defer std.mem.volatile_zero(mut b2)
+        assert std.crypto.ct_eq_fixed(b1, b2)
+    }
+}
+
+test "zeroized PrivateKey fails closed with BadScalar without trapping" {
+    let sk = private_key_from_bytes(hex48(
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+    ))?
+    defer sk.wipe()
+    let peer_pk = public_key(sk)?
+    let digest = std.crypto.sha384(std.bytes.of_str("zeroized key guard"))
+
+    sk.zeroize()
+
+    assert (try public_key(sk)).err() == .Some(Error.BadScalar)
+    match (try ecdh(sk, peer_pk)) {
+        .Ok(ss) => { ss.wipe(); assert false }
+        .Err(e) => assert e == Error.BadScalar
+    }
+    assert (try sign_digest_der(sk, digest)).err() == .Some(Error.BadScalar)
+    match (try encode_mpint_private_key(sk)) {
+        .Ok(sec) => { sec.wipe(); assert false }
+        .Err(e) => assert e == Error.BadScalar
+    }
+}
+
+test "ECDH RFC 5903 section 8.2 NIST P-384 known-answer vector" {
+    let i_sk = private_key_from_bytes(hex48(
+        "099f3c7034d4a2c699884d73a375a67f7624ef7c6b3c0f160647b67414dce655e35b538041e649ee3faef896783ab194"
+    ))?
+    defer i_sk.wipe()
+    let r_sk = private_key_from_bytes(hex48(
+        "41cb0779b4bdb85d47846725fbec3c9430fab46cc8dc5060855cc9bda0aa2942e0308312916b8ed2960e4bd55a7448fc"
+    ))?
+    defer r_sk.wipe()
+    let gi_want = hex97("04667842d7d180ac2cde6f74f37551f55755c7645c20ef73e31634fe72b4c55ee6de3ac808acb4bdb4c88732aee95f41aa9482ed1fc0eeb9cafc4984625ccfc23f65032149e0e144ada024181535a0f38eeb9fcff3c2c947dae69b4c634573a81c")
+    let gr_want = hex97("04e558dbef53eecde3d3fccfc1aea08a89a987475d12fd950d83cfa41732bc509d0d1ac43a0336def96fda41d0774a3571dcfbec7aacf3196472169e838430367f66eebe3c6e70c416dd5f0c68759dd1fff83fa40142209dff5eaad96db9e6386c")
+    let girx_want = hex48(
+        "11187331c279962d93d604243fd592cb9d0a926f422e47187521287e7156c5c4d603135569b9e9d09cf5d4a270f59746"
+    )
+
+    assert public_key(i_sk)? == gi_want
+    assert public_key(r_sk)? == gr_want
+
+    let ss_i = ecdh(i_sk, gr_want)?
+    defer ss_i.wipe()
+    let ss_r = ecdh(r_sk, gi_want)?
+    defer ss_r.wipe()
+    assert ss_i.expose() == girx_want
+    assert ss_r.expose() == girx_want
+}
+
+test "ECDH Wycheproof representative vectors (normal, compressed rejected, x=0)" {
+    // Wycheproof ecdh_secp384r1_ecpoint_test.json tcId 1 (valid)
+    let sk1 = private_key_from_bytes(hex48(
+        "766e61425b2da9f846c09fc3564b93a6f8603b7392c785165bf20da948c49fd1fb1dee4edd64356b9f21c588b75dfd81"
+    ))?
+    defer sk1.wipe()
+    let pub1 = hex97("04790a6e059ef9a5940163183d4a7809135d29791643fc43a2f17ee8bf677ab84f791b64a6be15969ffa012dd9185d8796d9b954baa8a75e82df711b3b56eadff6b0f668c3b26b4b1aeb308a1fcc1c680d329a6705025f1c98a0b5e5bfcb163caa")
+    let want1 = hex48("6461defb95d996b24296f5a1832b34db05ed031114fbe7d98d098f93859866e4de1e229da71fef0c77fe49b249190135")
+    let ss1 = ecdh(sk1, pub1)?
+    defer ss1.wipe()
+    assert ss1.expose() == want1
+
+    // tcId 2 (compressed public key — refused by policy)
+    let pub2 = hex_bytes("02790a6e059ef9a5940163183d4a7809135d29791643fc43a2f17ee8bf677ab84f791b64a6be15969ffa012dd9185d8796")
+    match (try ecdh(sk1, pub2)) {
+        .Ok(ss) => { ss.wipe(); assert false }
+        .Err(e) => assert e == Error.BadPoint
+    }
+
+    // tcId 3 (valid shared secret with x == 0; Wycheproof private has leading 0x00 sign byte)
+    let sk3 = private_key_from_bytes(hex48(
+        "a2b6442a37f8a3759d2cb91df5eca75b14f5a6766da8035cc1943b15a8e4ebb6025f373be334080f22ab821a3535a6a7"
+    ))?
+    defer sk3.wipe()
+    let pub3 = hex97("04490e96d17f4c6ceccd45def408cea33e9704a5f1b01a3de2eaaa3409fd160d78d395d6b3b003d71fd1f590fad95bf1c9d8665efc2070d059aa847125c2f707435955535c7c5df6d6c079ec806dce6b6849d337140db7ca50616f9456de1323c4")
+    let ss3 = ecdh(sk3, pub3)?
+    defer ss3.wipe()
+    assert ss3.expose() == [0u8; 48]
+}
+
+test "ECDSA RFC 6979 Appendix A.2.6 P-384 SHA-384 known-answer vectors" {
+    let sk = private_key_from_bytes(hex48(
+        "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5"
+    ))?
+    defer sk.wipe()
+    let pk_want = hex97("04ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720")
+    assert public_key(sk)? == pk_want
+
+    // Message = "sample"
+    let r_sample = hex48("94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe46")
+    let s_sample = hex48("99ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8")
+
+    let der_sample = sign_der(sk, std.bytes.of_str("sample"))?
+    let parsed_sample = parse_der_signature(der_sample)?
+    assert parsed_sample.r == r_sample
+    assert parsed_sample.s == s_sample
+    verify_der(pk_want, std.bytes.of_str("sample"), der_sample)?
+
+    let ssh_sample = sign_ssh(sk, std.bytes.of_str("sample"))?
+    verify_ssh(pk_want, std.bytes.of_str("sample"), ssh_sample)?
+
+    // Message = "test"
+    let r_test = hex48("8203b63d3c853e8d77227fb377bcf7b7b772e97892a80f36ab775d509d7a5feb0542a7f0812998da8f1dd3ca3cf023db")
+    let s_test = hex48("ddd0760448d42d8a43af45af836fce4de8be06b485e9b61b827c2f13173923e06a739f040649a667bf3b828246baa5a5")
+
+    let der_test = sign_der(sk, std.bytes.of_str("test"))?
+    let parsed_test = parse_der_signature(der_test)?
+    assert parsed_test.r == r_test
+    assert parsed_test.s == s_test
+    verify_der(pk_want, std.bytes.of_str("test"), der_test)?
+
+    let ssh_test = sign_ssh(sk, std.bytes.of_str("test"))?
+    verify_ssh(pk_want, std.bytes.of_str("test"), ssh_test)?
+
+    // Wrong message fails verification.
+    let wrong_msg = try verify_der(pk_want, std.bytes.of_str("test"), der_sample)
+    assert wrong_msg.err() == .Some(Error.BadSignature)
+}
+
+test "ECDSA NIST ACVP ECDSA-SigVer-1.0 P-384 SHA2-384 vectors" {
+    // tgId 37, tcId 256 (valid)
+    let msg256 = hex_bytes("8b7ae2c9b43b3150f3da84628b155b1c6d6980dea90d21c34768e0cf71fe6c4e75fca4b297440b43a0b40d11c55e92b13691e1cd3d8165302c7a0ec07ed20400ec4ac01dc692ad4e37bd600f3d4d3e55285ea275ff5898361a6b444493430001c34a5f03b4ba0fd906e026d5b8809b70bfa1037fd3c74b4b4e75d8d66bb32f5d")
+    let pk256 = hex97("0435178b13894cf9a62345989b5e62297e31d2cc085f25791866c7d66056f96212ef78b92b8442e76a8ba34ada651a1c3850d2605c29e3c4d9b0158d5ac178b51acac435d73e671f09bba7e0f7c741e502b34fe348083ddb22955cf4e2bec92cd1")
+    let r256 = hex48("51c098f7285711bb5b17427482f58d2633c530d6ffbe1d8efb117a30f59e3072d4eb3fdb8db5372c2b4d83c2d6051d58")
+    let s256 = hex48("1481a2669efee8546625adb6703f8c8946343473cb69d54dbc86ac689ed71e03f47b88e8d49b5c02b92730b7aa44e80e")
+    let der256 = encode_der_signature(r256, s256)?
+    verify_der(pk256, msg256, der256)?
+    let rs256 = encode_ssh_rs(r256, s256)?
+    verify_ssh_rs(pk256, msg256, rs256)?
+
+    // tgId 37, tcId 253 (invalid signature)
+    let msg253 = hex_bytes("bff36a3ce97669e08ff28adcb751d6e37988cb50b6771a0f64aa8fd1a743d6b85c42eb60bcf97dbdd93f5079cfb3793a373af5c611878aaa5426366633431fe06b5a8f318c0e1d6e4fdcd841216e359b11c314c6234212ec73776ed968cc99b28072e8054e8bfd4b0119082373fe22c2009f33cdf5a052535fddbc895a1e8857")
+    let pk253 = hex97("0458a611520578539eb8a638c23aae319dd5fab541c8d0d310f8e981245fc19a59ad7ddb8b519a38921b932d7e8f255600a69d1c442161c9fd62faa8b1b81de40dfb781b68d27fef5afcf41bc6d5698e5a6303b0f4e772831569d2409e085d073d")
+    let r253 = hex48("9afe46a7ac63022d5168be228836df1add9a77ec94d92d2ad2647601545379bcb23c085177fe191879a867f719b5ff08")
+    let s253 = hex48("39af6ddf8a6aafe398e1adb8377b44f70ba54e4764f1ee1e9e1cff282bb4b08fd530d5a6cbd458f351308664077074b9")
+    let der253 = encode_der_signature(r253, s253)?
+    let res253 = try verify_der(pk253, msg253, der253)
+    assert res253.err() == .Some(Error.BadSignature)
+}
+
+test "ECDSA nonce determinism, non-reuse across messages, and non-bias" {
+    let sk = private_key_from_bytes(hex48(
+        "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5"
+    ))?
+    defer sk.wipe()
+    let pk = public_key(sk)?
+
+    // Determinism: identical key + message produces identical signature.
+    let sig_a = sign_der(sk, std.bytes.of_str("determinism check"))?
+    let sig_b = sign_der(sk, std.bytes.of_str("determinism check"))?
+    assert sig_a == sig_b
+
+    // Non-reuse: 32 distinct messages (including 1-bit deltas) must produce 32 distinct r values.
+    let rs = Vec.with_capacity<[u8; 48]>(32)
+    let first_bytes = Vec.with_capacity<u8>(32)
+    let high_bit_set: u64 = 0
+    for i in 0..32u64 {
+        let msg: [u8; 8] = [0u8; 8]
+        msg[0] = i.to_u8()
+        msg[7] = (i ^ 0x5a).to_u8()
+        let der = sign_der(sk, msg)?
+        verify_der(pk, msg, der)?
+        let parsed = parse_der_signature(der)?
+        for prev in rs {
+            assert prev != parsed.r
+        }
+        rs.push(parsed.r)
+        first_bytes.push(parsed.r[0])
+        if (parsed.r[0] & 0x80) != 0 {
+            high_bit_set += 1
+        }
+    }
+    // Sanity check against gross bias: among 32 RFC 6979 nonces, MSB of r is neither always 0 nor always 1,
+    // and not all leading bytes are identical.
+    assert high_bit_set > 0 && high_bit_set < 32
+    let any_diff: bool = false
+    for b in first_bytes {
+        if b != first_bytes[0] { any_diff = true }
+    }
+    assert any_diff
+
+    // Non-reuse across distinct keys on the same message.
+    let key_rs = Vec.with_capacity<[u8; 48]>(8)
+    for k in 1..9u64 {
+        let d: [u8; 48] = [0u8; 48]
+        d[47] = k.to_u8()
+        d[0] = 0x11
+        let ki = private_key_from_bytes(d)?
+        defer ki.wipe()
+        let der = sign_der(ki, std.bytes.of_str("shared message"))?
+        let parsed = parse_der_signature(der)?
+        for prev in key_rs {
+            assert prev != parsed.r
+        }
+        key_rs.push(parsed.r)
+    }
+}
+
+test "seeded property: ECDH commutativity and ECDSA DER/SSH round trips" (seed: u64) {
+    let seed_a: [u8; 8] = [
+        (seed >> 56).to_u8(), (seed >> 48).to_u8(), (seed >> 40).to_u8(), (seed >> 32).to_u8(),
+        (seed >> 24).to_u8(), (seed >> 16).to_u8(), (seed >> 8).to_u8(), seed.to_u8(),
+    ]
+    let seed_b: [u8; 8] = [
+        seed_a[0] ^ 0xa5, seed_a[1] ^ 0x5a, seed_a[2] ^ 0x3c, seed_a[3] ^ 0xc3,
+        seed_a[4] ^ 0xf0, seed_a[5] ^ 0x0f, seed_a[6] ^ 0x99, seed_a[7] ^ 0x66,
+    ]
+    let da = std.crypto.sha384(seed_a)
+    let db = std.crypto.sha384(seed_b)
+    // Ensure valid scalar in [1, n-1] by clearing top byte if needed (0x00..0x7f is always < n).
+    da[0] = da[0] & 0x7f
+    if !scalar_valid(da) { da[47] = 1 }
+    db[0] = db[0] & 0x7f
+    if !scalar_valid(db) { db[47] = 2 }
+
+    let ska = private_key_from_bytes(da)?
+    defer ska.wipe()
+    let skb = private_key_from_bytes(db)?
+    defer skb.wipe()
+    let pka = public_key(ska)?
+    let pkb = public_key(skb)?
+
+    let ssa = ecdh(ska, pkb)?
+    defer ssa.wipe()
+    let ssb = ecdh(skb, pka)?
+    defer ssb.wipe()
+    assert ssa.expose() == ssb.expose()
+
+    let msg = std.crypto.sha384(pka)
+    let der = sign_der(ska, msg)?
+    verify_der(pka, msg, der)?
+
+    let ssh_blob = sign_ssh(ska, msg)?
+    verify_ssh(pka, msg, ssh_blob)?
+
+    // Tampering with 1 bit of message fails verification.
+    let bad_msg = msg
+    bad_msg[0] = bad_msg[0] ^ 0x01
+    let bad = try verify_ssh(pka, bad_msg, ssh_blob)
+    assert bad.err() == .Some(Error.BadSignature)
+}

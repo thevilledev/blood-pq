@@ -1,0 +1,318 @@
+namespace composite
+
+priv fn copy_bytes_vec(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn expect_bad_priv(move res: Result<PrivateKey, Error>) {
+    match res {
+        .Ok(sk) => { sk.wipe(); assert false }
+        .Err(e) => assert e == Error.BadPrivateKey
+    }
+}
+
+priv fn expect_invalid_sig(res: Result<(), Error>) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == Error.InvalidSignature
+    }
+}
+
+priv fn put_u32_be(mut buf: Vec<u8>, pos: u64, v: u64) {
+    buf[pos] = ((v >> 24) & 0xff).to_u8()
+    buf[pos + 1] = ((v >> 16) & 0xff).to_u8()
+    buf[pos + 2] = ((v >> 8) & 0xff).to_u8()
+    buf[pos + 3] = (v & 0xff).to_u8()
+}
+
+test "message_representative matches draft-ietf-sshm-composite-sigs-04 §4.2.1-4.2.2" {
+    let mp = message_representative(std.bytes.of_str("hello"))
+    assert mp.len() == 130
+    // Prefix (32 bytes)
+    let pref = std.bytes.of_str("CompositeAlgorithmSignatures2025")
+    assert pref.len() == 32
+    for i in 0..32 { assert mp[i] == pref[i] }
+    // Label (33 bytes)
+    let lbl = std.bytes.of_str("COMPSIG-MLDSA87-ECDSA-P384-SHA512")
+    assert lbl.len() == 33
+    for i in 0..33 { assert mp[32 + i] == lbl[i] }
+    // len(ctx) == 0x00
+    assert mp[65] == 0x00
+    // SHA-512("hello")
+    let h = std.crypto.sha512(std.bytes.of_str("hello"))
+    for i in 0..64 { assert mp[66 + i] == h[i] }
+
+    // Empty message produces distinct SHA-512 digest
+    let mp_empty = message_representative(std.bytes.of_str(""))
+    assert mp_empty != mp
+    assert mp_empty[65] == 0x00
+}
+
+test "keygen, Show redaction, wire public key and agent private key round trips" {
+    provide { std.sys.Host } {
+    let sk = generate()?
+    defer sk.wipe()
+    assert std.text.show(sk) == "<REDACTED>"
+
+    let pk = sk.public_key()
+    let pk_blob = pk.encode()
+    assert pk_blob.len() == SSH_PUBLIC_KEY_LEN // 2717 bytes
+
+    let pk2 = decode_public_key(pk_blob)?
+    assert pk2 == pk
+    assert pk2.encode() == pk_blob
+
+    // Inner & agent private key round trips
+    let pub_inner = pk.encode_inner()
+    assert pub_inner.len() == COMPOSITE_PK_INNER_LEN // 2693 bytes
+    let priv_secret = sk.encode_inner()?
+    defer priv_secret.wipe()
+    let sk2 = decode_private_key(pub_inner, priv_secret.expose_bytes())?
+    defer sk2.wipe()
+    assert sk2 == sk
+    assert sk2.public_key() == pk
+
+    let agent_secret = sk.encode_agent_record()?
+    defer agent_secret.wipe()
+    let sk3 = decode_agent_record(agent_secret.expose_bytes())?
+    defer sk3.wipe()
+    assert sk3 == sk
+    }
+}
+
+test "KEY-3 and KEY-6 reject malformed public keys and mismatched private keys" {
+    provide { std.sys.Host } {
+    let sk_a = generate()?
+    defer sk_a.wipe()
+    let sk_b = generate()?
+    defer sk_b.wipe()
+
+    let pk_a_blob = sk_a.public_key().encode()
+
+    // Wrong length (truncated & trailing byte)
+    assert (try decode_public_key(pk_a_blob[0..2716])).err() == .Some(Error.BadPublicKey)
+    let with_trail = copy_bytes_vec(pk_a_blob)
+    with_trail.push(0x00)
+    assert (try decode_public_key(with_trail)).err() == .Some(Error.BadPublicKey)
+
+    // Wrong algorithm name
+    let bad_alg = copy_bytes_vec(pk_a_blob)
+    bad_alg[4] = 0x58 // 'X'
+    assert (try decode_public_key(bad_alg)).err() == .Some(Error.BadPublicKey)
+
+    // Invalid P-384 point Q (flip last byte -> off curve)
+    let bad_q = copy_bytes_vec(pk_a_blob)
+    bad_q[2716] = bad_q[2716] ^ 0x01
+    assert (try decode_public_key(bad_q)).err() == .Some(Error.BadPublicKey)
+
+    // Compressed P-384 point prefix (0x02 instead of 0x04)
+    let comp_q = copy_bytes_vec(pk_a_blob)
+    comp_q[2717 - 97] = 0x02
+    assert (try decode_public_key(comp_q)).err() == .Some(Error.BadPublicKey)
+
+    // KEY-6: Mismatched ML-DSA seed vs public key
+    let pub_a_inner = sk_a.public_key().encode_inner()
+    let priv_a_sec = sk_a.encode_inner()?
+    defer priv_a_sec.wipe()
+    let priv_b_sec = sk_b.encode_inner()?
+    defer priv_b_sec.wipe()
+
+    // Swap ML-DSA seed (first 32 bytes)
+    let bad_seed_priv = copy_bytes_vec(priv_a_sec.expose_bytes())
+    defer std.crypto.Wipe.wipe_in_place(mut bad_seed_priv)
+    bad_seed_priv[0] = bad_seed_priv[0] ^ 0x01
+    expect_bad_priv(try decode_private_key(pub_a_inner, bad_seed_priv))
+
+    // Swap P-384 scalar (keep ML-DSA seed from A, P-384 mpint from B)
+    let mixed_priv = Vec.with_capacity<u8>(90)
+    defer std.crypto.Wipe.wipe_in_place(mut mixed_priv)
+    let pa = priv_a_sec.expose_bytes()
+    let pb = priv_b_sec.expose_bytes()
+    for i in 0..32 { mixed_priv.push(pa[i]) }
+    for i in 32..pb.len() { mixed_priv.push(pb[i]) }
+    expect_bad_priv(try decode_private_key(pub_a_inner, mixed_priv))
+
+    // Trailing byte on private_inner
+    let trail_priv = copy_bytes_vec(pa)
+    defer std.crypto.Wipe.wipe_in_place(mut trail_priv)
+    trail_priv.push(0x00)
+    expect_bad_priv(try decode_private_key(pub_a_inner, trail_priv))
+    }
+}
+
+test "sign and verify round trip (hedged and deterministic)" {
+    provide { std.sys.Host } {
+    let sk = generate()?
+    defer sk.wipe()
+    let pk = sk.public_key()
+    let pk_blob = pk.encode()
+    let msg = std.bytes.of_str("SSH composite signature test payload")
+
+    let sig1 = sign(sk, msg)?
+    assert sig1.len() >= MIN_SSH_SIG_LEN && sig1.len() <= MAX_SSH_SIG_LEN
+    verify(pk, msg, sig1)?
+    verify_blob(pk_blob, msg, sig1)?
+
+    // Deterministic signing with fixed ML-DSA randomness reproduces exact bytes
+    let rnd: [u8; 32] = [0x42u8; 32]
+    let d1 = sign_with_mldsa_randomness(sk, msg, rnd)?
+    let d2 = sign_with_mldsa_randomness(sk, msg, rnd)?
+    assert d1 == d2
+    verify(pk, msg, d1)?
+    }
+}
+
+test "SIG-4 adversarial: bad ML-DSA, bad ECDSA, swapped parts, wrong label, single component, trailing, non-canonical mpint" {
+    provide { std.sys.Host } {
+    let sk_a = generate()?
+    defer sk_a.wipe()
+    let sk_b = generate()?
+    defer sk_b.wipe()
+    let pk_a = sk_a.public_key()
+    let pk_b = sk_b.public_key()
+
+    let msg1 = std.bytes.of_str("message one")
+    let msg2 = std.bytes.of_str("message two")
+
+    let sig_a1 = sign(sk_a, msg1)?
+    let sig_a2 = sign(sk_a, msg2)?
+    let sig_b1 = sign(sk_b, msg1)?
+
+    verify(pk_a, msg1, sig_a1)?
+    verify(pk_a, msg2, sig_a2)?
+    verify(pk_b, msg1, sig_b1)?
+
+    // Layout of sig_blob:
+    // [0..20]: string "ssh-mldsa87-p384"
+    // [20..24]: uint32 inner_len
+    // [24..4651]: byte[4627] mldsa_sig
+    // [4651..end]: mpint r || mpint s
+
+    // 1. Valid ML-DSA + corrupted ECDSA -> InvalidSignature
+    let bad_ecdsa = copy_bytes_vec(sig_a1)
+    bad_ecdsa[bad_ecdsa.len() - 1] = bad_ecdsa[bad_ecdsa.len() - 1] ^ 0x01
+    expect_invalid_sig(try verify(pk_a, msg1, bad_ecdsa))
+
+    // 2. Corrupted ML-DSA + valid ECDSA -> InvalidSignature
+    let bad_mldsa = copy_bytes_vec(sig_a1)
+    bad_mldsa[24] = bad_mldsa[24] ^ 0x01
+    expect_invalid_sig(try verify(pk_a, msg1, bad_mldsa))
+
+    // 3. Swapped parts across two messages (msg1 ML-DSA + msg2 ECDSA, and reverse) -> InvalidSignature
+    let swap_m12 = Vec.with_capacity<u8>(sig_a2.len())
+    for i in 0..24 { swap_m12.push(sig_a2[i]) }
+    for i in 24..4651 { swap_m12.push(sig_a1[i]) }
+    for i in 4651..sig_a2.len() { swap_m12.push(sig_a2[i]) }
+    expect_invalid_sig(try verify(pk_a, msg1, swap_m12))
+    expect_invalid_sig(try verify(pk_a, msg2, swap_m12))
+
+    let swap_m21 = Vec.with_capacity<u8>(sig_a1.len())
+    for i in 0..24 { swap_m21.push(sig_a1[i]) }
+    for i in 24..4651 { swap_m21.push(sig_a2[i]) }
+    for i in 4651..sig_a1.len() { swap_m21.push(sig_a1[i]) }
+    expect_invalid_sig(try verify(pk_a, msg1, swap_m21))
+    expect_invalid_sig(try verify(pk_a, msg2, swap_m21))
+
+    // 4. Swapped parts across two keys (key A ML-DSA + key B ECDSA, and reverse) -> InvalidSignature
+    let swap_kab = Vec.with_capacity<u8>(sig_b1.len())
+    for i in 0..24 { swap_kab.push(sig_b1[i]) }
+    for i in 24..4651 { swap_kab.push(sig_a1[i]) }
+    for i in 4651..sig_b1.len() { swap_kab.push(sig_b1[i]) }
+    expect_invalid_sig(try verify(pk_a, msg1, swap_kab))
+    expect_invalid_sig(try verify(pk_b, msg1, swap_kab))
+
+    // 5. Wrong algorithm label in signature blob -> InvalidSignature
+    let bad_label = copy_bytes_vec(sig_a1)
+    bad_label[19] = 0x35 // "ssh-mldsa87-p385"
+    expect_invalid_sig(try verify(pk_a, msg1, bad_label))
+
+    // 6. ML-DSA component signature used alone -> InvalidSignature
+    let mldsa_only = Vec.with_capacity<u8>(4651)
+    for i in 0..20 { mldsa_only.push(sig_a1[i]) }
+    mldsa_only.push(0x00); mldsa_only.push(0x00); mldsa_only.push(0x12); mldsa_only.push(0x13) // 4627
+    for i in 24..4651 { mldsa_only.push(sig_a1[i]) }
+    expect_invalid_sig(try verify(pk_a, msg1, mldsa_only))
+
+    // 7. ECDSA component signature used alone (re-labelled as composite) -> InvalidSignature
+    let ecdsa_len = sig_a1.len() - 4651
+    let ecdsa_only = Vec.with_capacity<u8>(24 + ecdsa_len)
+    for i in 0..20 { ecdsa_only.push(sig_a1[i]) }
+    ecdsa_only.push(0x00); ecdsa_only.push(0x00); ecdsa_only.push(0x00); ecdsa_only.push(ecdsa_len.to_u8())
+    for i in 4651..sig_a1.len() { ecdsa_only.push(sig_a1[i]) }
+    expect_invalid_sig(try verify(pk_a, msg1, ecdsa_only))
+
+    // 8. Trailing byte on outer wire blob -> InvalidSignature
+    let trail_outer = copy_bytes_vec(sig_a1)
+    trail_outer.push(0x00)
+    expect_invalid_sig(try verify(pk_a, msg1, trail_outer))
+
+    // 9. Trailing byte inside inner composite_signature string -> InvalidSignature
+    let trail_inner = copy_bytes_vec(sig_a1)
+    trail_inner.push(0x00)
+    let new_inner_len = trail_inner.len() - 24
+    put_u32_be(mut trail_inner, 20, new_inner_len)
+    expect_invalid_sig(try verify(pk_a, msg1, trail_inner))
+
+    // 10. Non-canonical mpint (prepend extra 0x00 to r when MSB < 0x80, or double 0x00 when MSB >= 0x80)
+    let noncanon = Vec.with_capacity<u8>(sig_a1.len() + 1)
+    for i in 0..4651 { noncanon.push(sig_a1[i]) }
+    let r_len = (sig_a1[4651].to_u64() << 24) | (sig_a1[4652].to_u64() << 16) |
+                (sig_a1[4653].to_u64() << 8) | sig_a1[4654].to_u64()
+    let r_len_plus = r_len + 1
+    noncanon.push(((r_len_plus >> 24) & 0xff).to_u8())
+    noncanon.push(((r_len_plus >> 16) & 0xff).to_u8())
+    noncanon.push(((r_len_plus >> 8) & 0xff).to_u8())
+    noncanon.push((r_len_plus & 0xff).to_u8())
+    noncanon.push(0x00) // redundant leading 0x00 (either before <0x80 or before existing 0x00)
+    for i in 4655..sig_a1.len() { noncanon.push(sig_a1[i]) }
+    put_u32_be(mut noncanon, 20, noncanon.len() - 24)
+    expect_invalid_sig(try verify(pk_a, msg1, noncanon))
+
+    // 11. Wrong message & wrong key -> InvalidSignature
+    expect_invalid_sig(try verify(pk_a, msg2, sig_a1))
+    expect_invalid_sig(try verify(pk_b, msg1, sig_a1))
+    }
+}
+
+test "seeded property: composite parsers never trap and sign/verify round trip holds" (seed: u64) {
+    provide { std.sys.Host } {
+    let sk = generate()?
+    defer sk.wipe()
+    let pk = sk.public_key()
+
+    // Construct a seeded message of length 0..64
+    let msg_len: u64 = seed & 63
+    let msg = Vec.with_capacity<u8>(msg_len)
+    let state: u64 = (seed ^ 0x9e3779b97f4a7c15) | 1
+    for _ in 0..msg_len {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        msg.push(((state >> 56) & 0xff).to_u8())
+    }
+
+    let sig = sign(sk, msg)?
+    verify(pk, msg, sig)?
+
+    // Mutate one seeded byte in the signature -> MUST fail with InvalidSignature (never trap)
+    let mut_pos = state % sig.len()
+    let mutated = copy_bytes_vec(sig)
+    mutated[mut_pos] = mutated[mut_pos] ^ 0x80
+    expect_invalid_sig(try verify(pk, msg, mutated))
+
+    // Arbitrary junk input to public key / private key / verify parsers -> never trap
+    let junk_len: u64 = (state >> 8) & 127
+    let junk = Vec.with_capacity<u8>(junk_len)
+    for _ in 0..junk_len {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        junk.push(((state >> 56) & 0xff).to_u8())
+    }
+    assert (try decode_public_key(junk)).is_err()
+    expect_bad_priv(try decode_agent_record(junk))
+    expect_invalid_sig(try verify(pk, msg, junk))
+    }
+}

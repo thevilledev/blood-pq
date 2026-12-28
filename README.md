@@ -1,29 +1,32 @@
 # blood-pq
 
-Post-quantum key exchange for the [Blood](https://github.com/anomalyco/blood) programming
-language, written in Blood.
+Post-quantum key exchange and signatures for the [Blood](https://github.com/anomalyco/blood)
+programming language, written in Blood.
 
-Two packages live here. Both let two parties agree on a 32-byte secret over an open channel,
-in a way designed to hold against an attacker with a large quantum computer.
+Three packages live here:
 
 - **[`xwing`](xwing)** is X-Wing, a hybrid of ML-KEM-768 and X25519
   ([draft-connolly-cfrg-xwing-kem](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/)).
-  The secret stays safe as long as either of the two holds. Start here: it is the cautious
-  choice while ML-KEM is young, and it has no parameters to pick.
+  The secret stays safe as long as either of the two holds. Start here for key exchange: it is
+  the cautious choice while ML-KEM is young, and it has no parameters to pick.
 - **[`mlkem`](mlkem)** is ML-KEM-512, ML-KEM-768 and ML-KEM-1024
-  ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)), the mechanism NIST standardised in
-  2024 and formerly called Kyber. Use it when something requires plain ML-KEM.
+  ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)), the key-encapsulation mechanism
+  NIST standardised in 2024 and formerly called Kyber. Use it when something requires plain
+  ML-KEM.
+- **[`mldsa`](mldsa)** is pure ML-DSA-44, ML-DSA-65 and ML-DSA-87
+  ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)), the lattice-based digital signature
+  scheme formerly called Dilithium. HashML-DSA is not included.
 
-Blood's standard library has neither in a release yet.
+Blood's standard library has none of these in a release yet.
 
 > [!WARNING]
-> **Unaudited. Do not use it in production.** Nobody independent has reviewed this code, and no
-> tool has checked the compiled code for timing leaks. Blood itself is pre-alpha.
+> **Unaudited. Do not use it in production.** No independent review has been done, and no tool
+> has checked the compiled code for timing leaks. Blood itself is pre-alpha.
 > [docs/security.md](docs/security.md) says exactly what has and has not been checked.
 
 ## Using X-Wing
 
-You need Blood 0.0.23 ([install instructions](https://github.com/anomalyco/blood#get-started)).
+You need Blood 0.0.25 ([install instructions](https://github.com/anomalyco/blood#get-started)).
 
 X-Wing uses `mlkem` underneath, and both draw random bytes from the system. Blood wants your
 project to approve that for each of them. Add this line to your `package.blood`, inside
@@ -105,6 +108,35 @@ pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } {
 
 [docs/mlkem.md](docs/mlkem.md) is the full reference.
 
+## Using ML-DSA
+
+```sh
+blood pkg add github:thevilledev/blood-pq@v0.2.0 --path mldsa --name mldsa --caps Random
+```
+
+```blood
+namespace app
+
+pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    try {
+        let set = mldsa.ParamSet.Mldsa87
+        let keys = mldsa.keygen(set)?
+        let msg = std.bytes.of_str("hello")
+        let sig = mldsa.sign(set, keys.seed, msg, [])?
+        mldsa.verify(set, keys.public_key, msg, sig, [])?
+        keys.wipe()
+        std.sys.Stdio.write_out("signature verified\n")?
+        0
+    } catch {
+        mldsa.Error.BadPublicKey | mldsa.Error.BadSecretKey | mldsa.Error.BadSignature | mldsa.Error.BadContext | mldsa.Error.SigningExhausted => 1,
+        std.os.Errno { .. } => 1,
+        std.sys.IoError { .. } => 1,
+    }
+}
+```
+
+[docs/mldsa.md](docs/mldsa.md) is the full reference.
+
 ## Two things to know first
 
 **A wrong ciphertext is not an error.** If a ciphertext was damaged or forged, `decapsulate`
@@ -133,6 +165,16 @@ other deployments settled on, and the one inside X-Wing.
 | Shared secret | 32 bytes | 32 bytes | 32 bytes |
 
 "Comparable to" is NIST's security category for each set.
+
+ML-DSA also has three sizes. The 32-byte seed is the secret storage form:
+
+| | ML-DSA-44 | ML-DSA-65 | ML-DSA-87 |
+| --- | --- | --- | --- |
+| `ParamSet` | `.Mldsa44` | `.Mldsa65` | `.Mldsa87` |
+| Public key | 1312 bytes | 1952 bytes | 2592 bytes |
+| Secret seed (stored) | 32 bytes | 32 bytes | 32 bytes |
+| Expanded secret key | 2560 bytes | 4032 bytes | 4896 bytes |
+| Signature | 2420 bytes | 3309 bytes | 4627 bytes |
 
 ## The API at a glance
 
@@ -196,26 +238,29 @@ The keys are random, so the hex differs on every run.
 
 ## How it is tested
 
-`blood test` runs 83 tests. Both packages reproduce published test vectors, from Go's
-`crypto/mlkem` and `crypto/hpke` and from the X-Wing draft, and match a Python transcription
-of their specification; the ML-KEM one is itself checked against kyber-py and OpenSSL. All
-3,255 checks built from the [Wycheproof](https://github.com/C2SP/wycheproof) vectors pass too.
+`blood test --release` runs 112 tests across `mlkem`, `mldsa`, `xwing`, `acvp`, `wycheproof`,
+and the examples. Both `mlkem` and `mldsa` pass NIST ACVP vectors (450 run, 450 passed; 405
+ML-DSA pre-hash/internal-interface vectors skipped) and
+[Wycheproof](https://github.com/C2SP/wycheproof) vectors (4,348 run, 4,348 passed; 69 ML-DSA
+external-mu vectors skipped). `mldsa` also agrees byte-for-byte with `dilithium-py 1.5.1` on
+300 random inputs across all three sizes.
 
 [docs/testing.md](docs/testing.md) has the details and how to run each part.
 
 ## Limits
 
-- It is unaudited, as the warning above says.
+- No independent review has been done.
 - X-Wing is still an Internet-Draft. A later revision could change the scheme.
-- It is written for clarity, not speed. An ML-KEM operation takes roughly 0.1 to 0.25 ms and
-  an X-Wing operation 0.2 to 0.4 ms in a release build, several times slower than a tuned
-  implementation. [docs/design.md](docs/design.md#speed) explains the trade.
-- There are no signatures: ML-DSA is not here.
+- It is written for clarity, not speed. In `--release` builds, ML-KEM takes roughly 0.1 to
+  0.25 ms, X-Wing 0.2 to 0.4 ms, and ML-DSA-87 roughly 0.18 ms (keygen), 1.17 ms (sign) and
+  0.22 ms (verify). [docs/design.md](docs/design.md#speed) explains the trade.
+- HashML-DSA (pre-hash ML-DSA) is not implemented.
 - It is not wired into Blood's TLS, whose list of key-exchange groups is fixed in `pkg/tls`.
 
 ## Where to go next
 
-- To use a package: [docs/xwing.md](docs/xwing.md) or [docs/mlkem.md](docs/mlkem.md).
+- To use a package: [docs/xwing.md](docs/xwing.md), [docs/mlkem.md](docs/mlkem.md) or
+  [docs/mldsa.md](docs/mldsa.md).
 - To decide whether to trust it: [docs/security.md](docs/security.md) and
   [docs/testing.md](docs/testing.md).
 - To understand the code: [docs/design.md](docs/design.md).

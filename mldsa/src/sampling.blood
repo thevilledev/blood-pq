@@ -1,0 +1,167 @@
+/// Sampling polynomials, matrices and masks from SHAKE128 and SHAKE256
+/// (FIPS 204 §7.3, Algorithms 29–34).
+namespace mldsa
+
+/// Algorithm 29 (`SampleInBall`): samples a polynomial `c in R_q` with exactly
+/// `tau` coefficients in `{1, q - 1}` and the rest `0`, from public `rho`
+/// (`c_tilde`).
+priv fn sample_in_ball(tau: u64, rho: [u8]) -> [u32; 256] {
+    let c = POLY_ZERO
+    let xof = std.crypto.Shake256.new()
+    xof.update(rho)
+
+    let sign_bytes: [u8; 8] = [0u8; 8]
+    xof.squeeze(mut sign_bytes)
+    let signs: u64 = 0
+    for b in 0..8 {
+        signs |= sign_bytes[b].to_u64() << (8 * b)
+    }
+
+    let one_byte: [u8; 1] = [0u8; 1]
+    for i in (N - tau)..N {
+        let j: u64 = 256
+        while j > i {
+            xof.squeeze(mut one_byte)
+            j = one_byte[0].to_u64()
+        }
+        c[i] = c[j]
+        // sign bit 0 -> +1, sign bit 1 -> -1 (q - 1)
+        let bit = signs & 1
+        c[j] = if bit == 0 { 1u32 } else { Q32 - 1 }
+        signs >>= 1
+    }
+    xof.wipe()
+    c
+}
+
+/// Algorithm 30 (`RejNTTPoly`): samples one NTT-form polynomial of the public
+/// matrix `A_hat` from `SHAKE128(rho || s || r)`.
+priv fn rej_ntt_poly(rho: [u8; 32], s: u8, r: u8) -> [u32; 256] {
+    let a = POLY_ZERO
+    let xof = std.crypto.Shake128.new()
+    xof.update(rho)
+    xof.update([s, r])
+
+    let block: [u8; 168] = [0u8; 168] // SHAKE128_RATE = 168 (divisible by 3)
+    let j: u64 = 0
+    while j < N {
+        xof.squeeze(mut block)
+        let pos: u64 = 0
+        while pos < 168 && j < N {
+            let b0 = block[pos].to_u32()
+            let b1 = block[pos + 1].to_u32()
+            let b2 = (block[pos + 2] & 0x7fu8).to_u32()
+            pos += 3
+            let z = b0 | (b1 << 8) | (b2 << 16)
+            if z < Q32 {
+                a[j] = z
+                j += 1
+            }
+        }
+    }
+    xof.wipe()
+    a
+}
+
+/// Branchless `n mod 5` for `n in 0..15` (used by `RejBoundedPoly` when
+/// `eta = 2`, avoiding `%`).
+priv fn mod5_under15(n: u64) -> u64 {
+    let q = (n * 205) >> 10
+    n - 5 * q
+}
+
+/// Algorithm 31 (`RejBoundedPoly`): samples a secret polynomial with
+/// coefficients in `[-eta, eta]` (stored in `R_q` as `0..q`) from
+/// `SHAKE256(rho_prime || le16(nonce))`.
+priv fn rej_bounded_poly(eta: u64, rho_prime: [u8; 64], nonce: u16) -> [u32; 256] {
+    let a = POLY_ZERO
+    let xof = std.crypto.Shake256.new()
+    xof.update(rho_prime)
+    xof.update([(nonce & 0xff).to_u8(), (nonce >> 8).to_u8()])
+
+    let block: [u8; 136] = [0u8; 136] // SHAKE256_RATE = 136
+    let j: u64 = 0
+    while j < N {
+        xof.squeeze(mut block)
+        let pos: u64 = 0
+        while pos < 136 && j < N {
+            let byte = block[pos].to_u64()
+            pos += 1
+            let z0 = byte & 0x0f
+            let z1 = byte >> 4
+            if eta == 2 {
+                if z0 < 15 {
+                    a[j] = fq_from_i32(2i32 - mod5_under15(z0).to_i32())
+                    j += 1
+                }
+                if z1 < 15 && j < N {
+                    a[j] = fq_from_i32(2i32 - mod5_under15(z1).to_i32())
+                    j += 1
+                }
+            } else {
+                // eta == 4
+                if z0 < 9 {
+                    a[j] = fq_from_i32(4i32 - z0.to_i32())
+                    j += 1
+                }
+                if z1 < 9 && j < N {
+                    a[j] = fq_from_i32(4i32 - z1.to_i32())
+                    j += 1
+                }
+            }
+        }
+    }
+    std.mem.volatile_zero_slice(mut block)
+    xof.wipe()
+    a
+}
+
+/// Algorithm 32 (`ExpandA`): expands `rho` into the `k x l` NTT-form matrix
+/// `A_hat` (stored in a fixed `8 x 7` array; only `0..k` by `0..l` are used).
+priv fn expand_a(k: u64, l: u64, rho: [u8; 32]) -> [[[u32; 256]; 7]; 8]
+    requires k <= 8 && l <= 7 {
+    let a_hat: [[[u32; 256]; 7]; 8] = [[POLY_ZERO; 7]; 8]
+    for r in 0..k {
+        for s in 0..l {
+            a_hat[r][s] = rej_ntt_poly(rho, s.to_u8(), r.to_u8())
+        }
+    }
+    a_hat
+}
+
+/// Algorithm 33 (`ExpandS`): expands `rho_prime` into secret vectors `s1` (`l`
+/// polynomials) and `s2` (`k` polynomials).
+priv fn expand_s(p: Params, rho_prime: [u8; 64]) -> ([[u32; 256]; 7], [[u32; 256]; 8]) {
+    let s1: [[u32; 256]; 7] = [POLY_ZERO; 7]
+    let s2: [[u32; 256]; 8] = [POLY_ZERO; 8]
+    for r in 0..p.l {
+        s1[r] = rej_bounded_poly(p.eta, rho_prime, r.to_u16())
+    }
+    for r in 0..p.k {
+        s2[r] = rej_bounded_poly(p.eta, rho_prime, (p.l + r).to_u16())
+    }
+    (s1, s2)
+}
+
+/// Algorithm 34 (`ExpandMask`): samples `l` masking polynomials `y` with
+/// coefficients in `[-(gamma1 - 1), gamma1]` (stored in `R_q`) from
+/// `SHAKE256(rho_prime_prime || le16(mu + r))`.
+priv fn expand_mask(p: Params, rho_prime_prime: [u8; 64], mu: u64) -> [[u32; 256]; 7]
+    requires mu + p.l <= 65535 {
+    let y: [[u32; 256]; 7] = [POLY_ZERO; 7]
+    let buf: [u8; 640] = [0u8; 640] // max c = 32 * 20 = 640 bytes
+    let byte_len = 32 * p.z_bits
+    for r in 0..p.l {
+        let nonce = (mu + r).to_u16()
+        let xof = std.crypto.Shake256.new()
+        xof.update(rho_prime_prime)
+        xof.update([(nonce & 0xff).to_u8(), (nonce >> 8).to_u8()])
+        xof.squeeze(mut buf[0..byte_len])
+        xof.wipe()
+        let (poly, _) = bit_unpack_poly_checked(p.z_bits, p.gamma1, (1u64 << p.z_bits) - 1, buf[0..byte_len])
+        y[r] = poly
+        std.mem.volatile_zero_slice(mut poly)
+    }
+    std.mem.volatile_zero_slice(mut buf)
+    y
+}

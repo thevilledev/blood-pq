@@ -1,0 +1,108 @@
+/// Runs NIST ACVP test vectors (github.com/usnistgov/ACVP-Server) against the
+/// packages in this workspace.
+///
+///     blood run --release acvp.main -- path/to/acvp/json-files
+///
+/// Expects subdirectories named `ML-KEM-keyGen-FIPS203` and
+/// `ML-KEM-encapDecap-FIPS203`, each containing `prompt.json` and
+/// `expectedResults.json`.
+///
+/// Exits 0 if every executed vector passes, 1 if any fails, and 2 if a file
+/// could not be read or parsed.
+namespace acvp
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.write_out("usage: blood run --release acvp.main -- path/to/acvp/json-files\n")?
+            return 2
+        }
+        run(args[0])?
+    } catch {
+        std.sys.IoError { .. } => 2,
+    }
+}
+
+fn run(folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let all_passed = true
+    let unreadable = false
+    let total_run = 0u64
+    let total_passed = 0u64
+    let total_skipped = 0u64
+
+    let sets = [
+        ("ML-KEM-keyGen-FIPS203", Suite.MlkemKeyGen),
+        ("ML-KEM-encapDecap-FIPS203", Suite.MlkemEncapDecap),
+        ("ML-DSA-keyGen-FIPS204", Suite.MldsaKeyGen),
+        ("ML-DSA-sigGen-FIPS204", Suite.MldsaSigGen),
+        ("ML-DSA-sigVer-FIPS204", Suite.MldsaSigVer),
+    ]
+    for entry in sets {
+        let name = entry.0
+        let suite = entry.1
+        match run_suite("$folder/$name", suite)? {
+            .Some(tally) => {
+                report(name, tally)?
+                total_run = total_run + tally.passed + tally.failed.len()
+                total_passed = total_passed + tally.passed
+                total_skipped = total_skipped + tally.skipped
+                if tally.failed.len() > 0 { all_passed = false }
+            }
+            .None => { unreadable = true }
+        }
+    }
+
+    if unreadable { return 2 }
+    let verdict = if all_passed { "all passed" } else { "FAILURES" }
+    std.sys.Stdio.write_out("$total_run vectors run, $total_passed passed, $total_skipped skipped: $verdict\n")?
+    if all_passed { 0 } else { 1 }
+}
+
+fn run_suite(dir: str, suite: Suite) -> Option<Tally>
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let prompt = read_json("$dir/prompt.json")? ?? return .None
+    let expected = read_json("$dir/expectedResults.json")? ?? return .None
+    try { .Some(run_acvp(prompt, expected, suite)?) } catch {
+        Unreadable.Shape { what } => {
+            std.sys.Stdio.write_out("$dir is not the ACVP file expected: $what\n")?
+            .None
+        }
+    }
+}
+
+fn read_json(path: str) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        _ => {
+            std.sys.Stdio.write_out("cannot read $path\n")?
+            return .None
+        }
+    }
+    try { .Some(std.json.Value.parse_bytes(bytes)?) } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.write_out("$path is not JSON\n")?
+            .None
+        }
+    }
+}
+
+fn report(name: str, tally: Tally) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ran = tally.passed + tally.failed.len()
+    let status = if tally.failed.len() == 0 { "ok  " } else { "FAIL" }
+    std.sys.Stdio.write_out("$status  $name: $ran run, ${tally.passed} passed, ${tally.failed.len()} failed, ${tally.skipped} skipped\n")?
+    for detail in tally.details {
+        std.sys.Stdio.write_out("        $detail\n")?
+    }
+    if tally.failed.len() > 0 {
+        let ids = ""
+        let shown = 0u64
+        for id in tally.failed {
+            if shown == 12 { break }
+            ids = "$ids $id"
+            shown = shown + 1
+        }
+        let more = if tally.failed.len() > shown { " and ${tally.failed.len() - shown} more" } else { "" }
+        std.sys.Stdio.write_out("        failed tcId:$ids$more\n")?
+    }
+}

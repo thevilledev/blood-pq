@@ -1,0 +1,172 @@
+/// Bit packing and key/signature encodings (FIPS 204 §7.1–7.2, Algorithms 16–28).
+namespace mldsa
+
+/// Packs 256 `bits`-wide unsigned coefficients into `32 * bits` bytes, LSB-first
+/// (Algorithm 16, `SimpleBitPack`). `bits` is public and in `1..=20`.
+priv fn pack_bits(bits: u64, coeffs: [u32; 256], mut out: [u8])
+    requires bits >= 1 && bits <= 20 && out.len == 32 * bits {
+    let mask: u64 = (1u64 << bits) - 1
+    let buf: u64 = 0
+    let have: u64 = 0
+    let pos: u64 = 0
+    for i in 0..N {
+        buf |= (coeffs[i].to_u64() & mask) << have
+        have += bits
+        while have >= 8 {
+            out[pos] = (buf & 0xff).to_u8()
+            pos += 1
+            buf >>= 8
+            have -= 8
+        }
+    }
+}
+
+/// Unpacks 256 `bits`-wide unsigned coefficients from `32 * bits` bytes,
+/// LSB-first (Algorithm 18, `SimpleBitUnpack`). `bits` is public and in `1..=20`.
+priv fn unpack_bits(bits: u64, src: [u8]) -> [u32; 256]
+    requires bits >= 1 && bits <= 20 && src.len == 32 * bits {
+    let mask: u64 = (1u64 << bits) - 1
+    let out = POLY_ZERO
+    let buf: u64 = 0
+    let have: u64 = 0
+    let pos: u64 = 0
+    for i in 0..N {
+        while have < bits {
+            buf |= src[pos].to_u64() << have
+            pos += 1
+            have += 8
+        }
+        out[i] = (buf & mask).to_u32()
+        buf >>= bits
+        have -= bits
+    }
+    out
+}
+
+/// Algorithm 17 (`BitPack`) for a polynomial in `R_q` whose centered
+/// representatives lie in `[-a, b]`: packs `b - (w mod+- q)` in `bits` bits.
+@overflow(wrap)
+priv fn bit_pack_poly(bits: u64, b: u64, poly: [u32; 256], mut out: [u8])
+    requires bits >= 1 && bits <= 20 && out.len == 32 * bits {
+    let mapped = POLY_ZERO
+    for i in 0..N {
+        let r = poly[i].to_u64()
+        let gt_half = std.crypto.ct_mask_u64((HALF_Q - r) >> 63)
+        // If `r <= HALF_Q`, `b - r`; else `r` represents `r - q`, so `b - (r - q) = b + q - r`.
+        let val = std.crypto.ct_pick_u64(gt_half, b + Q - r, b - r)
+        mapped[i] = val.to_u32()
+    }
+    pack_bits(bits, mapped, mut out)
+    std.mem.volatile_zero_slice(mut mapped)
+}
+
+/// Algorithm 17 (`BitPack`) for signed `i32` coefficients in `[-a, b]`: packs
+/// `b - w[i]` in `bits` bits.
+priv fn bit_pack_signed(bits: u64, b: i32, poly: [i32; 256], mut out: [u8])
+    requires bits >= 1 && bits <= 20 && out.len == 32 * bits {
+    let mapped = POLY_ZERO
+    for i in 0..N {
+        mapped[i] = (b - poly[i]).to_u32()
+    }
+    pack_bits(bits, mapped, mut out)
+    std.mem.volatile_zero_slice(mut mapped)
+}
+
+/// Algorithm 19 (`BitUnpack`) into `R_q`: unpacks `bits`-wide unsigned values
+/// `u` and maps each to `(b - u) mod q`. Returns `(poly, out_of_range)` where
+/// `out_of_range` is `1` if any `u > max_val`, else `0`, in constant time.
+@overflow(wrap)
+priv fn bit_unpack_poly_checked(bits: u64, b: u64, max_val: u64, src: [u8]) -> ([u32; 256], u64)
+    requires bits >= 1 && bits <= 20 && src.len == 32 * bits {
+    let raw = unpack_bits(bits, src)
+    let out = POLY_ZERO
+    let bad: u64 = 0
+    for i in 0..N {
+        let u = raw[i].to_u64()
+        bad |= ct_ge_u64(u, max_val + 1)
+        // `(b - u) mod q`: if `u <= b`, `b - u`; else `q + b - u`.
+        let diff = b - u
+        let neg = std.crypto.ct_mask_u64(diff >> 63)
+        out[i] = (diff + (Q & neg)).to_u32()
+    }
+    std.mem.volatile_zero_slice(mut raw)
+    (out, bad)
+}
+
+/// Algorithm 20 (`HintBitPack`): encodes `k` hint polynomials (each `[u8; 256]`
+/// with entries in `{0, 1}`) into `omega + k` bytes. Only called on accepted
+/// (public) signatures.
+priv fn hint_bit_pack(k: u64, omega: u64, h: [[u8; 256]; 8], mut out: [u8])
+    requires k <= 8 && out.len == omega + k {
+    for i in 0..out.len() { out[i] = 0u8 }
+    let index: u64 = 0
+    for i in 0..k {
+        for j in 0..N {
+            if h[i][j] != 0u8 {
+                out[index] = j.to_u8()
+                index += 1
+            }
+        }
+        out[omega + i] = index.to_u8()
+    }
+}
+
+/// Algorithm 21 (`HintBitUnpack`): decodes `omega + k` bytes into `k` hint
+/// polynomials. Returns `.None` if the encoding is malformed (non-monotonic
+/// counters, counters exceeding `omega`, non-strictly-increasing indices within
+/// a polynomial, or non-zero padding bytes).
+priv fn hint_bit_unpack(k: u64, omega: u64, y: [u8]) -> Option<[[u8; 256]; 8]>
+    requires k <= 8 && y.len == omega + k {
+    let h: [[u8; 256]; 8] = [[0u8; 256]; 8]
+    let index: u64 = 0
+    for i in 0..k {
+        let limit = y[omega + i].to_u64()
+        if limit < index || limit > omega { return .None }
+        let first = index
+        while index < limit {
+            if index > first && y[index] <= y[index - 1] { return .None }
+            h[i][y[index].to_u64()] = 1u8
+            index += 1
+        }
+    }
+    for i in index..omega {
+        if y[i] != 0u8 { return .None }
+    }
+    .Some(h)
+}
+
+/// Algorithm 22 (`pkEncode`): encodes `rho` (32B) and `t1` (`k` polynomials,
+/// 10 bits per coefficient) into `pk`.
+priv fn pk_encode(k: u64, rho: [u8; 32], t1: [[u32; 256]; 8], mut pk: [u8])
+    requires k <= 8 && pk.len == 32 + 320 * k {
+    copy_bytes(mut pk[0..32], rho)
+    for i in 0..k {
+        pack_bits(10, t1[i], mut pk[32 + 320 * i..32 + 320 * (i + 1)])
+    }
+}
+
+/// Algorithm 23 (`pkDecode`): decodes `pk` into `(rho, t1)`.
+priv fn pk_decode(k: u64, pk: [u8]) -> ([u8; 32], [[u32; 256]; 8])
+    requires k <= 8 && pk.len == 32 + 320 * k {
+    let rho: [u8; 32] = [0u8; 32]
+    copy_bytes(mut rho, pk[0..32])
+    let t1: [[u32; 256]; 8] = [POLY_ZERO; 8]
+    for i in 0..k {
+        t1[i] = unpack_bits(10, pk[32 + 320 * i..32 + 320 * (i + 1)])
+    }
+    (rho, t1)
+}
+
+/// Algorithm 28 (`w1Encode`): encodes `w1` (`k` polynomials) into bytes.
+priv fn w1_encode(p: Params, w1: [[u32; 256]; 8], mut out: [u8])
+    requires out.len == 32 * p.w1_bits * p.k {
+    let stride = 32 * p.w1_bits
+    for i in 0..p.k {
+        pack_bits(p.w1_bits, w1[i], mut out[stride * i..stride * (i + 1)])
+    }
+}
+
+/// Copies `src` into `dst`; both must have the same length.
+priv fn copy_bytes(mut dst: [u8], src: [u8]) requires dst.len == src.len {
+    for i in 0..dst.len() { dst[i] = src[i] }
+}
