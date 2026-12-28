@@ -1,0 +1,18 @@
+// SSH composite signature algorithm `ssh-mldsa87-p384` for Blood.
+//
+// Implements `draft-ietf-sshm-composite-sigs-04` §4.1–§4.2 combining FIPS 204
+// ML-DSA-87 (`mldsa`) and NIST P-384 ECDSA with SHA-384 (`p384`).
+//
+// `caps: [.Random, .Fs]`: `.Random` is used for key generation and hedged
+// ML-DSA-87 signing. `.Fs` is required only because `p384` depends on Blood
+// v0.0.25's `pkg/tls` which declares `.Fs`; `composite` never uses `std.sys.Fs`.
+Package {
+    name: "composite"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Random, .Fs]
+    deps: [
+        Dep { name: "mldsa", caps: [.Random] }
+        Dep { name: "p384", caps: [.Random, .Fs] }
+    ]
+}
