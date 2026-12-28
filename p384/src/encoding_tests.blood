@@ -165,9 +165,9 @@ test "SSH ecdsa-sha2-nistp384 public key and signature blobs (KEY-4, SIG-5)" {
     assert (try decode_ssh_signature(trailing_sig)).err() == .Some(Error.BadSignature)
 
     // mpint private key round trip & rejection
-    let mpint_d = encode_mpint_private_key(sk)?
-    defer std.crypto.Wipe.wipe_in_place(mut mpint_d)
-    let sk_rt = decode_mpint_private_key(mpint_d)?
+    let mpint_d_sec = encode_mpint_private_key(sk)?
+    defer mpint_d_sec.wipe()
+    let sk_rt = decode_mpint_private_key(mpint_d_sec.expose_bytes())?
     defer sk_rt.wipe()
     assert sk_rt.to_bytes() == sk.to_bytes()
 
@@ -184,6 +184,31 @@ test "SSH ecdsa-sha2-nistp384 public key and signature blobs (KEY-4, SIG-5)" {
         .Ok(k) => { k.wipe(); assert false }
         .Err(e) => assert e == Error.BadMpint
     }
+}
+
+test "49-byte positive integers without leading 0x00 are rejected without trapping" {
+    // 49-byte positive integer with b0 = 0x01 (exceeds 48-byte P-384 scalar width)
+    // SSH (mpint r, mpint s): r = 49 bytes starting with 0x01, s = 0x01
+    let bad_ssh = std.bytes.Bytes.with_capacity(64)
+    bad_ssh.push_u32_be(49)
+    bad_ssh.push_byte(0x01)
+    for _ in 0..48 { bad_ssh.push_byte(0x00) }
+    bad_ssh.push_u32_be(1)
+    bad_ssh.push_byte(0x01)
+    assert (try parse_ssh_rs(bad_ssh.view_of())).err() == .Some(Error.BadSignature)
+
+    // ASN.1 DER SEQUENCE { INTEGER (49 bytes, b0=0x01), INTEGER (1 byte, 0x01) }
+    let bad_der = std.bytes.Bytes.with_capacity(64)
+    bad_der.push_byte(0x30)
+    bad_der.push_byte(54) // (2 + 49) + (2 + 1)
+    bad_der.push_byte(0x02)
+    bad_der.push_byte(49)
+    bad_der.push_byte(0x01)
+    for _ in 0..48 { bad_der.push_byte(0x00) }
+    bad_der.push_byte(0x02)
+    bad_der.push_byte(1)
+    bad_der.push_byte(0x01)
+    assert (try parse_der_signature(bad_der.view_of())).err() == .Some(Error.BadSignature)
 }
 
 test "seeded property: DER <-> SSH mpint round trip and parser never traps" (seed: u64) {

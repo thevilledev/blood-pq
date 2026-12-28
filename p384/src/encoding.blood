@@ -209,9 +209,9 @@ pub fn decode_mpint_private_key(mpint_bytes: [u8]) -> PrivateKey fails { Error }
     PrivateKey { inner: tls.Secret48.from_array(d) }
 }
 
-/// Encodes a validated P-384 `PrivateKey` as a canonical SSH `mpint` (RFC 4251 §5).
-/// The returned `Vec<u8>` contains secret material; the caller must wipe it after use.
-pub fn encode_mpint_private_key(sk: PrivateKey) -> Vec<u8> fails { Error } {
+/// Encodes a validated P-384 `PrivateKey` as a canonical SSH `mpint` (RFC 4251 §5),
+/// wrapped in `std.crypto.Secret` so callers must explicitly wipe it after use.
+pub fn encode_mpint_private_key(sk: PrivateKey) -> std.crypto.Secret<Vec<u8>> fails { Error } {
     let d = sk.inner.expose()
     defer std.mem.volatile_zero(mut d)
     if !tls.p384_scalar_valid(d) {
@@ -219,7 +219,8 @@ pub fn encode_mpint_private_key(sk: PrivateKey) -> Vec<u8> fails { Error } {
     }
     let out = std.bytes.Bytes.with_capacity(53)
     push_ssh_mpint48(mut out, d)
-    out.into_vec()
+    let vec = out.into_vec()
+    std.crypto.Secret.new(move vec)
 }
 
 /// Reads one strict DER positive INTEGER in `[1, n-1]` into a 48-byte big-endian array.

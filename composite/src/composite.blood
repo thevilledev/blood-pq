@@ -118,15 +118,13 @@ impl Eq for PrivateKey {
     pub fn eq(a: PrivateKey, b: PrivateKey) -> bool {
         let a_seed = a.mldsa_seed.expose_bytes()
         let b_seed = b.mldsa_seed.expose_bytes()
-        let seed_diff: u8 = 0
-        for i in 0..32 {
-            seed_diff = seed_diff | (a_seed[i] ^ b_seed[i])
-        }
         let a_d = a.p384_sk.to_bytes()
         defer std.mem.volatile_zero(mut a_d)
         let b_d = b.p384_sk.to_bytes()
         defer std.mem.volatile_zero(mut b_d)
-        seed_diff == 0 && std.crypto.ct_eq_fixed(a_d, b_d)
+        let eq_seed = std.crypto.ct_eq(a_seed, b_seed)
+        let eq_d = std.crypto.ct_eq_fixed(a_d, b_d)
+        ((if eq_seed { 1u8 } else { 0u8 }) & (if eq_d { 1u8 } else { 0u8 })) == 1
     }
 }
 
@@ -253,11 +251,12 @@ pub fn decode_public_key(blob: [u8]) -> PublicKey fails { Error } {
 /// Encodes `composite_private_key` inner bytes (`draft-ietf-sshm-composite-sigs-04` §4.1.4):
 /// `byte[32] mldsa_seed || mpint d`, wrapped in `std.crypto.Secret`.
 pub fn PrivateKey.encode_inner(sk: PrivateKey) -> std.crypto.Secret<Vec<u8>> fails { Error } {
-    let mpint_d = match (try p384.encode_mpint_private_key(sk.p384_sk)) {
+    let mpint_secret = match (try p384.encode_mpint_private_key(sk.p384_sk)) {
         .Ok(v) => v
         .Err(_) => fail Error.BadPrivateKey
     }
-    defer std.crypto.Wipe.wipe_in_place(mut mpint_d)
+    defer mpint_secret.wipe()
+    let mpint_d = mpint_secret.expose_bytes()
     let out = Vec.with_capacity<u8>(MLDSA_SEED_LEN + mpint_d.len())
     let seed = sk.mldsa_seed.expose_bytes()
     for i in 0..MLDSA_SEED_LEN {
@@ -282,7 +281,7 @@ pub fn PrivateKey.encode_agent_record(sk: PrivateKey) -> std.crypto.Secret<Vec<u
     push_ssh_str(mut out, SSH_KEY_TYPE)
     push_ssh_bytes(mut out, pub_inner)
     push_ssh_bytes(mut out, priv_inner)
-    let vec = copy_vec(out.view_of())
+    let vec = out.into_vec()
     std.crypto.Secret.new(move vec)
 }
 

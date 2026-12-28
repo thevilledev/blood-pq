@@ -161,6 +161,28 @@ test "keygen, public_key, validate_keypair, and secret redaction" {
     }
 }
 
+test "zeroized PrivateKey fails closed with BadScalar without trapping" {
+    let sk = private_key_from_bytes(hex48(
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+    ))?
+    defer sk.wipe()
+    let peer_pk = public_key(sk)?
+    let digest = std.crypto.sha384(std.bytes.of_str("zeroized key guard"))
+
+    sk.zeroize()
+
+    assert (try public_key(sk)).err() == .Some(Error.BadScalar)
+    match (try ecdh(sk, peer_pk)) {
+        .Ok(ss) => { ss.wipe(); assert false }
+        .Err(e) => assert e == Error.BadScalar
+    }
+    assert (try sign_digest_der(sk, digest)).err() == .Some(Error.BadScalar)
+    match (try encode_mpint_private_key(sk)) {
+        .Ok(sec) => { sec.wipe(); assert false }
+        .Err(e) => assert e == Error.BadScalar
+    }
+}
+
 test "ECDH RFC 5903 section 8.2 NIST P-384 known-answer vector" {
     let i_sk = private_key_from_bytes(hex48(
         "099f3c7034d4a2c699884d73a375a67f7624ef7c6b3c0f160647b67414dce655e35b538041e649ee3faef896783ab194"
