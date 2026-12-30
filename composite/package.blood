@@ -8,7 +8,7 @@
 // v0.0.28's `pkg/tls` which declares `.Fs`; `composite` never uses `std.sys.Fs`.
 Package {
     name: "composite"
-    version: "0.1.1"
+    version: "0.1.2"
     src: "src"
     caps: [.Random, .Fs]
     deps: [

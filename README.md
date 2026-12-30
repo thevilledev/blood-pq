@@ -31,7 +31,7 @@ X-Wing draws its own random bytes. Only `xwing` needs the `Random` grant. Its de
 `mlkem_core` needs none.
 
 ```sh
-blood pkg add github:thevilledev/blood-pq@v0.1.1 --path xwing --name xwing --caps Random
+blood pkg add github:thevilledev/blood-pq@v0.1.2 --path xwing --name xwing --caps Random
 ```
 
 If upgrading from `v0.1.0`, remove the old `["xwing", "mlkem"]` grant.
@@ -66,7 +66,7 @@ pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } {
 ## Using ML-KEM
 
 ```sh
-blood pkg add github:thevilledev/blood-pq@v0.1.1 --path mlkem --name mlkem --caps Random
+blood pkg add github:thevilledev/blood-pq@v0.1.2 --path mlkem --name mlkem --caps Random
 ```
 
 `mlkem` needs `--caps Random` for `keygen` and `encapsulate`. If you supply your own
@@ -74,7 +74,7 @@ randomness or only check keys or decapsulate, use [`mlkem_core`](docs/mlkem.md#s
 instead. It needs no grants.
 
 ```sh
-blood pkg add github:thevilledev/blood-pq@v0.1.1 --path mlkem_core --name mlkem_core
+blood pkg add github:thevilledev/blood-pq@v0.1.2 --path mlkem_core --name mlkem_core
 ```
 
 The following example uses `mlkem` with system randomness.
@@ -110,7 +110,7 @@ pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } {
 ## Using ML-DSA
 
 ```sh
-blood pkg add https://github.com/thevilledev/blood-pq.git --branch main --path mldsa --name mldsa --caps Random
+blood pkg add https://github.com/thevilledev/blood-pq.git --tag v0.1.2 --path mldsa --name mldsa --caps Random
 ```
 
 ```blood

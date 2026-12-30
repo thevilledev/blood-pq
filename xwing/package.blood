@@ -1,7 +1,7 @@
 // X-Wing draws its own random bytes and supplies both ML-KEM inputs.
 Package {
     name: "xwing"
-    version: "0.1.1"
+    version: "0.1.2"
     src: "src"
     caps: [.Random]
     deps: [Dep { name: "mlkem_core" }]

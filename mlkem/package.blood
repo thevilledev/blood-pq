@@ -5,7 +5,7 @@
 // depends on it grants the same on its `Dep`, which `--caps Random` writes.
 Package {
     name: "mlkem"
-    version: "0.1.1"
+    version: "0.1.2"
     src: "src"
     caps: [.Random]
     deps: [Dep { name: "mlkem_core" }]
