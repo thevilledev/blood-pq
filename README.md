@@ -110,7 +110,7 @@ pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } {
 ## Using ML-DSA
 
 ```sh
-blood pkg add github:thevilledev/blood-pq@v0.2.0 --path mldsa --name mldsa --caps Random
+blood pkg add https://github.com/thevilledev/blood-pq.git --branch main --path mldsa --name mldsa --caps Random
 ```
 
 ```blood
@@ -120,10 +120,10 @@ pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } {
     try {
         let set = mldsa.ParamSet.Mldsa87
         let keys = mldsa.keygen(set)?
+        defer keys.wipe()
         let msg = std.bytes.of_str("hello")
         let sig = mldsa.sign(set, keys.seed, msg, [])?
         mldsa.verify(set, keys.public_key, msg, sig, [])?
-        keys.wipe()
         std.sys.Stdio.write_out("signature verified\n")?
         0
     } catch {
