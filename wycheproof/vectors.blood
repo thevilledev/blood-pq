@@ -78,9 +78,9 @@ const XWING_LABEL: [u8; 6] = [0x5cu8, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c]
 fn run_vectors(doc: std.json.Value, kind: Kind, set: mlkem.ParamSet) -> Tally fails { Unreadable } {
     let fixture = XWingFixture { decaps_key: [0x42u8; 32], encaps_key: xwing.encaps_key([0x42u8; 32]) }
     let tally = Tally { passed: 0, failed: Vec.new(), skipped: 0, skip_reason: "" }
-    let groups = field(doc, "testGroups")?
+    let groups = nonempty_array(doc, "testGroups")?
     for g in 0..groups.len() {
-        let tests = field(item(groups, g)?, "tests")?
+        let tests = nonempty_array(item(groups, g)?, "tests")?
         for i in 0..tests.len() {
             let vector = item(tests, i)?
             let id = field(vector, "tcId")?.as_u64() ?? fail Unreadable.Shape { what: "a tcId is not a number" }
@@ -96,6 +96,7 @@ fn run_vectors(doc: std.json.Value, kind: Kind, set: mlkem.ParamSet) -> Tally fa
             if passed { tally.passed = tally.passed + 1 } else { tally.failed.push(id) }
         }
     }
+    check_count(doc, tally)?
     tally
 }
 
@@ -166,10 +167,10 @@ fn run_mldsa_vectors(doc: std.json.Value, kind: MldsaKind, set: mldsa.ParamSet) 
         skipped: 0,
         skip_reason: "Internal external-mu interface not exposed",
     }
-    let groups = field(doc, "testGroups")?
+    let groups = nonempty_array(doc, "testGroups")?
     for g in 0..groups.len() {
         let group = item(groups, g)?
-        let tests = field(group, "tests")?
+        let tests = nonempty_array(group, "tests")?
         for i in 0..tests.len() {
             let vector = item(tests, i)?
             let id = field(vector, "tcId")?.as_u64() ?? fail Unreadable.Shape { what: "a tcId is not a number" }
@@ -185,6 +186,7 @@ fn run_mldsa_vectors(doc: std.json.Value, kind: MldsaKind, set: mldsa.ParamSet) 
             if passed { tally.passed = tally.passed + 1 } else { tally.failed.push(id) }
         }
     }
+    check_count(doc, tally)?
     tally
 }
 
@@ -325,9 +327,30 @@ fn xwing_ciphertext_passes(vector: std.json.Value, fixture: XWingFixture) -> boo
 
 // ---- reading a vector ----
 
+/// Wycheproof files declare their total, including unsupported cases.
+/// Small hand-written fixtures can omit it.
+fn check_count(doc: std.json.Value, tally: Tally) fails { Unreadable } {
+    if !has(doc, "numberOfTests") { return }
+    let declared = field(doc, "numberOfTests")?.as_u64() ??
+        fail Unreadable.Shape { what: "numberOfTests must be an unsigned integer" }
+    let found = tally.passed + tally.failed.len() + tally.skipped
+    if declared != found {
+        fail Unreadable.Shape { what: "numberOfTests is $declared but found $found tests" }
+    }
+}
+
 /// The value under `key`.
 fn field(object: std.json.Value, key: str) -> std.json.Value fails { Unreadable } {
     try { object.get(key)? } catch { std.NotFound => fail Unreadable.Shape { what: "no \"$key\"" } }
+}
+
+/// Require cases even if the group only contains unsupported tests.
+fn nonempty_array(object: std.json.Value, key: str) -> std.json.Value fails { Unreadable } {
+    let list = field(object, key)?
+    if !list.is_array() || list.len() == 0 {
+        fail Unreadable.Shape { what: "$key must be a non-empty array" }
+    }
+    list
 }
 
 /// The `i`th value of a list.

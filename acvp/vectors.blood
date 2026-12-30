@@ -24,8 +24,8 @@ enum Unreadable {
 fn run_acvp(prompt: std.json.Value, expected: std.json.Value, suite: Suite) -> Tally
     fails { Unreadable } {
     let tally = Tally { passed: 0, failed: Vec.new(), skipped: 0, details: Vec.new() }
-    let p_groups = field(prompt, "testGroups")?
-    let e_groups = field(expected, "testGroups")?
+    let p_groups = nonempty_array(prompt, "testGroups")?
+    let e_groups = nonempty_array(expected, "testGroups")?
     if p_groups.len() != e_groups.len() {
         fail Unreadable.Shape { what: "prompt and expectedResults have different testGroup counts" }
     }
@@ -37,8 +37,8 @@ fn run_acvp(prompt: std.json.Value, expected: std.json.Value, suite: Suite) -> T
         if p_tg != e_tg {
             fail Unreadable.Shape { what: "mismatched tgId between prompt and expectedResults" }
         }
-        let p_tests = field(pg, "tests")?
-        let e_tests = field(eg, "tests")?
+        let p_tests = nonempty_array(pg, "tests")?
+        let e_tests = nonempty_array(eg, "tests")?
         if p_tests.len() != e_tests.len() {
             fail Unreadable.Shape { what: "prompt and expectedResults have different test counts in group $p_tg" }
         }
@@ -339,6 +339,15 @@ fn matching_tc_id(pt: std.json.Value, et: std.json.Value) -> u64 fails { Unreada
 
 fn field(object: std.json.Value, key: str) -> std.json.Value fails { Unreadable } {
     try { object.get(key)? } catch { std.NotFound => fail Unreadable.Shape { what: "no \"$key\"" } }
+}
+
+/// Require cases even if the group only contains unsupported tests.
+fn nonempty_array(object: std.json.Value, key: str) -> std.json.Value fails { Unreadable } {
+    let list = field(object, key)?
+    if !list.is_array() || list.len() == 0 {
+        fail Unreadable.Shape { what: "$key must be a non-empty array" }
+    }
+    list
 }
 
 fn item(list: std.json.Value, i: u64) -> std.json.Value fails { Unreadable } {
