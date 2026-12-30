@@ -247,7 +247,7 @@ def build_driver(repo_root: Path, ws_dir: Path) -> Path:
         shutil.copytree(repo_root / pkg, ws_dir / pkg)
     shutil.copy2(repo_root / "package.lock", ws_dir / "package.lock")
     (ws_dir / "workspace.blood").write_text(
-        'Workspace {\n    members: ["mldsa", "p384", "composite", "driver"]\n    toolchain: "0.0.25"\n}\n'
+        'Workspace {\n    members: ["mldsa", "p384", "composite", "driver"]\n    toolchain: "0.0.28"\n}\n'
     )
     drv_src = ws_dir / "driver" / "src"
     drv_src.mkdir(parents=True)
