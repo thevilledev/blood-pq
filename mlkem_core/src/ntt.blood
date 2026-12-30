@@ -3,7 +3,7 @@
 /// A polynomial is `[u16; 256]`: 256 field elements, lowest power first. The
 /// same type holds a polynomial in its ordinary form and in its transformed
 /// ("NTT") form; names ending in `_hat` are in NTT form, as in the standard.
-namespace mlkem
+namespace mlkem_core
 
 priv const N: u64 = 256
 

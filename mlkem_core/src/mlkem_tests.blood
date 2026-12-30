@@ -6,7 +6,7 @@
 ///
 /// Keys and ciphertexts are a kilobyte or more, so the tests compare their
 /// SHA3-256 hashes instead of spelling them out.
-namespace mlkem
+namespace mlkem_core
 
 priv const ALL_SETS: [ParamSet; 3] = [ParamSet.Mlkem512, ParamSet.Mlkem768, ParamSet.Mlkem1024]
 
@@ -237,23 +237,6 @@ test "sizes are the ones in FIPS 203 Table 3" {
         assert keys.decaps_key.len() == set.decaps_key_len()
         let sent = encapsulate_deterministic(set, keys.encaps_key, [1u8; 32])?
         assert sent.ciphertext.len() == set.ciphertext_len()
-    }
-}
-
-test "both sides get the same secret from fresh random keys" {
-    provide { std.sys.Random.Live } {
-        for set in ALL_SETS {
-            let keys = keygen(set)?
-            let sent = encapsulate(set, keys.encaps_key)?
-            assert decapsulate(set, keys.decaps_key, sent.ciphertext)? == sent.shared_secret
-
-            // Fresh randomness every time: new keys, new ciphertext, new secret.
-            let other_keys = keygen(set)?
-            let sent_again = encapsulate(set, keys.encaps_key)?
-            assert other_keys.encaps_key != keys.encaps_key
-            assert sent_again.ciphertext != sent.ciphertext
-            assert sent_again.shared_secret != sent.shared_secret
-        }
     }
 }
 

@@ -1,6 +1,6 @@
 /// Tests for K-PKE on its own. The known answers for it are covered through
 /// the public functions in `mlkem_tests.blood`.
-namespace mlkem
+namespace mlkem_core
 
 test "decrypting an encryption returns the message, for every parameter set" (seed: u64) {
     for set in ALL_SETS {

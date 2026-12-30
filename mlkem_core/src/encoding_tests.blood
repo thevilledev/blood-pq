@@ -1,5 +1,5 @@
 /// Tests for the byte encodings.
-namespace mlkem
+namespace mlkem_core
 
 priv const WIDTHS: [u64; 6] = [1, 4, 5, 10, 11, 12]
 

@@ -46,8 +46,11 @@ Before committing, run `blood check && blood lint && blood test --release`.
 
 ```text
 workspace.blood               groups the packages and examples; pins the compiler
-mlkem/
-  package.blood               the package manifest (name: mlkem, sources in src/)
+mlkem/                        public API with system randomness, depends on mlkem_core
+  src/mlkem.blood             keygen, encapsulate and the original deterministic API
+  src/api_tests.blood         API compatibility, input errors and fresh randomness
+mlkem_core/
+  package.blood               deterministic ML-KEM, no host capabilities
   src/
     mlkem.blood               public API; the KEM and its input checks
     kpke.blood                K-PKE, the encryption scheme inside the KEM
@@ -68,7 +71,7 @@ mldsa/
     field.blood               arithmetic modulo q = 8380417 (Solinas reduction)
     *_tests.blood             one test file per source file
 xwing/
-  package.blood               the package manifest (name: xwing, depends on mlkem)
+  package.blood               the package manifest (name: xwing, depends on mlkem_core)
   src/xwing.blood             the whole scheme
   src/xwing_tests.blood
 acvp/                         runs NIST ACVP vectors for mlkem and mldsa; a tool, not a library
@@ -80,6 +83,7 @@ wycheproof/                   runs the Wycheproof vectors; a tool, not a library
 examples/hybrid-session/      a separate package that depends on xwing by path
 examples/sealed-note/         a separate package that depends on mlkem by path
 tools/
+  test_mlkem_packages.sh      check the three ML-KEM and X-Wing installs from HEAD
   fips203.py                  FIPS 203 transcribed onto Python integers
   vectors.py                  cross-checks fips203.py and prints the mlkem test vectors
   xwing.py                    the X-Wing draft transcribed onto Python, on top of fips203.py
@@ -87,9 +91,9 @@ tools/
 docs/                         this guide, API references, design and security notes
 ```
 
-Every file under `mlkem/src` is in the `mlkem` namespace, so they see each other's private
-functions, and only `mlkem.blood` declares anything `pub`. `xwing` sees only what `mlkem`
-makes public. [design.md](design.md) maps each file to its section of the standard.
+Files under `mlkem_core/src` share private functions in the `mlkem_core` namespace.
+Only `mlkem.blood` declares public items. Both `xwing` and `mlkem` use that public API.
+[design.md](design.md) maps each file to its section of the standard.
 
 ## Conventions
 
@@ -117,40 +121,17 @@ makes public. [design.md](design.md) maps each file to its section of the standa
 
 ## Packaging and host access
 
-Blood packages declare which host capabilities they use, and a project that depends on one
-has to grant them. Both packages here need exactly one, `.Random`, for the functions that
-draw random bytes.
+Blood checks host access for every function in a fetched package, even those a caller
+never uses. Keep all deterministic ML-KEM operations in `mlkem_core` with `caps: []`.
+The `mlkem` and `xwing` packages each draw their own random bytes and need a direct
+`--caps Random` grant. Neither needs a transitive grant.
 
-**What a user grants.** A project that adds `mlkem` passes `--caps Random`, which writes
-`caps: [.Random]` on its `Dep`. A project that adds `xwing` does the same for `xwing` and
-also approves `mlkem`, which it reaches only through `xwing`:
+Both packages depend on `mlkem_core` by name with `Dep { name: "mlkem_core" }`. Blood
+resolves the bare name to a workspace sibling locally and to the same repository at the
+same commit when fetched. A fetched package cannot use a path dependency.
 
-```blood
-grants: [Grant { via: ["xwing", "mlkem"], caps: [.Random] }]
-```
-
-Blood asks for this line whenever a dependency of a dependency wants host access.
-`blood pkg add` prints it and changes nothing until it is in the project's `package.blood`.
-
-**Why each `package.blood` declares `caps: [.Random]`.** Leaving `caps` out looks friendlier
-and is not. `blood pkg add` then succeeds without a grant and `blood run` works, but
-`blood check` and `blood test` refuse the whole project, because Blood checks every function
-of a fetched package against what it was granted. Declaring the need makes `blood pkg add`
-stop at once and name the flag to pass.
-
-**How `xwing` depends on `mlkem`.** By name, with no path:
-`Dep { name: "mlkem", caps: [.Random] }`. Blood resolves a bare name to a sibling in the
-workspace, and to the same repository at the same commit when the package is fetched. A
-fetched package is not allowed a path dependency. The examples do use paths, which is fine
-for packages that are only ever built inside this workspace.
-
-**Trying an install against a local clone.** This works for a package that pulls in a
-sibling too:
-
-```sh
-BLOOD_PKG_ALLOW_LOCAL=1 blood pkg add file:///path/to/blood-pq --rev <full SHA> \
-    --path xwing --name xwing --caps Random
-```
+Run `tools/test_mlkem_packages.sh` after committing to exercise the Git installation
+path from a local clone. It uses three temporary projects outside this workspace.
 
 ## Adding a package
 
@@ -158,7 +139,7 @@ The repository is a workspace meant to hold several post-quantum packages.
 
 1. Run `blood new <name> --lib` at the repository root, and add the folder to `members` in
    `workspace.blood`.
-2. Depend on a sibling by name, as `xwing` does: `Dep { name: "mlkem", caps: [.Random] }`.
+2. Depend on a sibling by name, as `xwing` does with `Dep { name: "mlkem_core" }`.
 3. Put its reference and vector script under `tools/` and its API reference under `docs/`.
 4. Add it to the list at the top of the README, and an example under `examples/`.
 
@@ -169,7 +150,7 @@ Users add each package separately, with its own `--path`.
 There is no central registry; a release is a Git tag. One tag covers every package in the
 repository.
 
-1. Set `version` in `mlkem/package.blood` and `xwing/package.blood`.
+1. Set `version` in each package manifest, including `mlkem_core/package.blood`.
 2. `blood check && blood lint && blood test --release`.
 3. Tag and push: `git tag v0.1.0 && git push --tags`.
 

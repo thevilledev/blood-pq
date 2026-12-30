@@ -4,7 +4,7 @@
 ///
 /// A vector is `[[u16; 256]; 4]` and a matrix is four of those. Only the first
 /// `k` entries are used, so one type serves all three parameter sets.
-namespace mlkem
+namespace mlkem_core
 
 /// The numbers that tell the three parameter sets apart (FIPS 203 Table 2).
 @derive(Copy)

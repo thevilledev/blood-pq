@@ -1,5 +1,5 @@
 /// Deriving polynomials from seeds (FIPS 203 §4.2.2).
-namespace mlkem
+namespace mlkem_core
 
 /// Bytes SHAKE128 produces per block.
 priv const SHAKE128_BLOCK: u64 = 168

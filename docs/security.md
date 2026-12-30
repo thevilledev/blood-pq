@@ -1,6 +1,6 @@
 # Security notes
 
-What the `mlkem`, `mldsa` and `xwing` packages protect against, what they do not, and what has
+What the ML-KEM, ML-DSA and X-Wing packages protect against, what they do not, and what has
 actually been checked. Read this before relying on any of them for anything.
 
 ## Status
@@ -126,8 +126,9 @@ failure there as the sign of a bad ciphertext.
 system's generator, and fail if it returns fewer. The security of every key and every shared
 secret rests on those bytes.
 
-`keygen_from_seed` and `encapsulate_deterministic` take the bytes from the caller. A seed or
-`m` that is predictable, or reused, gives no security.
+`mlkem_core` has no host capabilities. Its `keygen_from_seed` and `encapsulate_deterministic`
+take the bytes from the caller. Use unpredictable seeds and fresh, uniformly random `m`
+values. The full `mlkem` package delegates its deterministic calls to this same code.
 
 ## Wiping
 
@@ -149,7 +150,7 @@ the ML-DSA `seed` array, and any expanded secret key or seed you supplied.
 ## X-Wing
 
 X-Wing's shared secret is meant to stay secret if either ML-KEM-768 or X25519 does. In this
-package the ML-KEM half is `mlkem`, so everything above applies to it. The X25519 half is
+package the ML-KEM half is `mlkem_core`, so everything above applies to it. The X25519 half is
 Blood's standard library; this package has not examined that code, though it passes every
 Wycheproof X25519 vector. The two secrets are hashed together with the one-time X25519 public
 key, the receiver's X25519 public key and a fixed label.

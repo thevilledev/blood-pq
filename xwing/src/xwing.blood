@@ -60,7 +60,7 @@ priv const X25519_BASE: [u8; 32] = [
 
 /// A decapsulation key expanded into the two key pairs it stands for.
 priv struct ExpandedKey {
-    mlkem: mlkem.KeyPair
+    mlkem: mlkem_core.KeyPair
     x25519_secret: [u8; 32]
     x25519_public: [u8; 32]
 }
@@ -106,7 +106,7 @@ pub fn encapsulate_deterministic(encaps_key: [u8; 1216], eseed: [u8; 64]) -> Enc
     let x25519_key = array32(encaps_key[MLKEM_ENCAPS_KEY_LEN..ENCAPS_KEY_LEN])
 
     let sent = try {
-        mlkem.encapsulate_deterministic(.Mlkem768, mlkem_key, array32(eseed[0..32]))?
+        mlkem_core.encapsulate_deterministic(.Mlkem768, mlkem_key, array32(eseed[0..32]))?
     } catch { _ => fail Error.BadEncapsKey }
 
     let ephemeral = array32(eseed[32..64])
@@ -143,7 +143,7 @@ pub fn decapsulate(decaps_key: [u8; 32], ciphertext: [u8; 1120]) -> [u8; 32] fai
 
     // The key was just generated and the length is fixed by the type, so
     // ML-KEM has nothing to refuse here.
-    let ss_m = mlkem.decapsulate(.Mlkem768, expanded.mlkem.decaps_key, ciphertext[0..MLKEM_CIPHERTEXT_LEN]) ?? [0u8; 32]
+    let ss_m = mlkem_core.decapsulate(.Mlkem768, expanded.mlkem.decaps_key, ciphertext[0..MLKEM_CIPHERTEXT_LEN]) ?? [0u8; 32]
     let shared_secret = combine(ss_m, ss_x, ct_x, expanded.x25519_public)
 
     std.mem.volatile_zero(mut ss_m)
@@ -169,7 +169,7 @@ priv fn expand(decaps_key: [u8; 32]) -> ExpandedKey {
     copy_bytes(mut mlkem_seed, stretched[0..64])
     let x25519_secret = array32(stretched[64..96])
     let expanded = ExpandedKey {
-        mlkem: mlkem.keygen_from_seed(.Mlkem768, mlkem_seed),
+        mlkem: mlkem_core.keygen_from_seed(.Mlkem768, mlkem_seed),
         x25519_secret,
         x25519_public: std.crypto.x25519(x25519_secret, X25519_BASE),
     }

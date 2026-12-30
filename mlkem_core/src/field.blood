@@ -6,7 +6,7 @@
 /// Nothing here uses a division instruction or chooses a path from a value,
 /// because the values are often secret. Use wrapping arithmetic where Blood
 /// would otherwise branch on an overflow check. See `docs/security.md`.
-namespace mlkem
+namespace mlkem_core
 
 priv const Q: u64 = 3329
 

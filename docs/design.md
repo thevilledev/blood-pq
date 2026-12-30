@@ -1,10 +1,9 @@
 # Design
 
-How the `mlkem` package implements FIPS 203 and the `xwing` package implements X-Wing, and why
-they are written the way they are. Read this before changing anything under `mlkem/src` or
-`xwing/src`.
+This page describes the design of ML-KEM and X-Wing. Read it before changing anything under
+`mlkem_core/src`, `mlkem/src` or `xwing/src`.
 
-Everything up to [X-Wing](#x-wing) is about `mlkem`. [Speed](#speed) and
+Everything up to [X-Wing](#x-wing) is about ML-KEM. [Speed](#speed) and
 [What was left out](#what-was-left-out) close the page.
 
 ## Goals
@@ -36,7 +35,10 @@ From the bottom layer up:
 - `mlkem.blood` is the KEM, the input checks and the public API (§6 and §7, Algorithms 16
   to 21).
 
-The layers only call downward. `mlkem.blood` is the only file with anything public.
+These files live in `mlkem_core/src`. Only `mlkem.blood` exposes public items. The
+`mlkem` package adds `keygen` and `encapsulate` with system randomness and forwards the
+deterministic calls. It keeps its original public types so existing callers need no new
+dependency or changes to their error handling.
 
 ## One API for three sizes
 
@@ -170,7 +172,7 @@ paths do the same work.
 
 ## X-Wing
 
-`xwing/src/xwing.blood` is the whole scheme: under two hundred lines on top of `mlkem` and the
+`xwing/src/xwing.blood` implements X-Wing using `mlkem_core` and the
 standard library's X25519, SHAKE256 and SHA3-256. It follows the pseudocode of
 draft-connolly-cfrg-xwing-kem function by function: `expand` is the draft's
 `expandDecapsulationKey`, `combine` its `Combiner`, `encaps_key` the public half of
@@ -186,7 +188,7 @@ Choices worth knowing about:
   secrets. Left out for now.
 - **Fixed-size arrays in the API.** X-Wing has one size, so keys and ciphertexts are
   `[u8; 1216]`, `[u8; 1120]` and `[u8; 32]`, and the compiler checks lengths. Underneath, the
-  calls into `mlkem` still return vectors.
+  calls into `mlkem_core` still return vectors.
 - **Low-order X25519 points are refused**, which is the one place the package is stricter than
   the draft's pseudocode. Key agreement goes through `std.crypto.x25519_shared`, which fails
   when the result is all zeros; `encapsulate` reports that as `BadEncapsKey` and `decapsulate`
@@ -197,8 +199,8 @@ Choices worth knowing about:
   only refuse a key or ciphertext that is not well-formed, and here the key was just generated
   and the length is fixed by the type. The code still has to give that case a value, and uses
   zeros.
-- **Randomness is drawn by `xwing`**, 64 bytes per encapsulation, and handed to `mlkem`'s
-  deterministic functions. `mlkem`'s own random functions are not used.
+- **Randomness is drawn by `xwing`**, 64 bytes per encapsulation. It supplies the
+  ML-KEM randomness to `mlkem_core`, which needs no host access.
 
 ## ML-DSA
 

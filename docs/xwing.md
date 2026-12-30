@@ -188,7 +188,7 @@ shared secret     = SHA3-256( ML-KEM secret ‖ X25519 secret ‖
                               one-time X25519 public key ‖ X25519 public key ‖ label )
 ```
 
-The label is the six bytes `\.//^\`. The ML-KEM half comes from the [`mlkem`](mlkem.md) package
+The label is the six bytes `\.//^\`. The ML-KEM half comes from the [`mlkem_core`](mlkem.md#supplying-the-randomness-yourself) package
 in this repository; X25519, SHAKE256 and SHA3-256 come from Blood's standard library.
 
 ## Working with other implementations

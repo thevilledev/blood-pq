@@ -1,5 +1,5 @@
 /// Tests for the number-theoretic transform and polynomial arithmetic.
-namespace mlkem
+namespace mlkem_core
 
 /// A polynomial with coefficients spread over `0..q`, different per `stream`.
 priv fn random_poly(stream: u64) -> [u16; 256] {
