@@ -1,5 +1,5 @@
 /// Tests for deriving polynomials from seeds.
-namespace mlkem
+namespace mlkem_core
 
 priv const RHO_HEX: str = "d299db5e46ed35dcf81d006d0c692f28094d486bda40a6006b80e5a9b363dd50"
 priv const SIGMA_HEX: str = "f44334e62a6ed36f8f6985b6d5090ac2671b2faa658ae3d697f99c92d72bfa69"

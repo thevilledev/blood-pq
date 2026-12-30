@@ -1,17 +1,8 @@
-// X-Wing, the hybrid of ML-KEM-768 and X25519, for Blood.
-//
-// `caps: [.Random]` because `generate_decaps_key` and `encapsulate` draw random
-// bytes from the system. The grant is passed on to `mlkem`, which declares the
-// same need; a project that fetches this package approves that with one
-// `Grant` line (see the README).
-//
-// `mlkem` is named without a path: Blood finds it as a sibling in this
-// workspace, and in the same repository when the package is fetched. A fetched
-// package may not use a path.
+// X-Wing draws its own random bytes and supplies both ML-KEM inputs.
 Package {
     name: "xwing"
     version: "0.1.0"
     src: "src"
     caps: [.Random]
-    deps: [Dep { name: "mlkem", caps: [.Random] }]
+    deps: [Dep { name: "mlkem_core" }]
 }

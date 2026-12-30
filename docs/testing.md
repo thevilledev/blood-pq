@@ -14,9 +14,10 @@ blood test                       # everything, unoptimized, about a minute
 blood test -k "refused"          # only tests whose name contains the text
 ```
 
-There are 112 tests: 55 for `mlkem`, 25 for `mldsa`, 16 for `xwing`, 8 for the two examples,
-3 for the ACVP runner, and 5 for the Wycheproof runner. Tests sit next to the code they cover,
-in `*_tests.blood`. Results are cached, so a second run with nothing changed finishes at once.
+Tests sit next to the code they cover in `*_tests.blood`. Results are cached, so a second
+run with nothing changed finishes at once. Run `tools/test_mlkem_packages.sh` to test
+fresh Git installs from the current commit. It exercises `mlkem_core` with `caps: []` and
+the `mlkem` and `xwing` examples with only a direct `Random` grant.
 
 A test written `test "name" (seed: u64) { ... }` runs eight times, with seeds 0 to 7, and
 uses the seed to pick different inputs each time.
@@ -27,7 +28,10 @@ full suite.
 
 ## What the tests check
 
-### mlkem
+### mlkem and mlkem_core
+
+The deterministic tests live in `mlkem_core`. Tests in `mlkem` check agreement between
+the two APIs, error mapping and operation with the system random source.
 
 The strongest evidence is agreement with other implementations. Ten thousand rounds of key
 generation, encapsulation and decapsulation for ML-KEM-768, hashed together, give the hash
@@ -86,7 +90,7 @@ both X-Wing vectors shipped with Go's `crypto/hpke`. A thousand accumulated roun
 Python transcription of the draft.
 
 Other tests check the structure. Each half of a key and of a ciphertext is exactly what
-`mlkem` and X25519 produce separately, damage to either half changes the secret, and a
+`mlkem_core` and X25519 produce separately, damage to either half changes the secret, and a
 malformed ML-KEM half or a low-order X25519 point is refused.
 
 ## Where expected values come from

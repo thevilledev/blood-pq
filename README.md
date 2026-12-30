@@ -3,8 +3,6 @@
 Post-quantum key exchange and signatures for the [Blood](https://github.com/anomalyco/blood)
 programming language, written in Blood.
 
-Three packages live here:
-
 - **[`xwing`](xwing)** is X-Wing, a hybrid of ML-KEM-768 and X25519
   ([draft-connolly-cfrg-xwing-kem](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/)).
   The secret stays safe as long as either of the two holds. Start here for key exchange: it is
@@ -12,7 +10,8 @@ Three packages live here:
 - **[`mlkem`](mlkem)** is ML-KEM-512, ML-KEM-768 and ML-KEM-1024
   ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)), the key-encapsulation mechanism
   NIST standardised in 2024 and formerly called Kyber. Use it when something requires plain
-  ML-KEM.
+  ML-KEM. **[`mlkem_core`](mlkem_core)** provides the deterministic operations without
+  requiring any host capabilities.
 - **[`mldsa`](mldsa)** is pure ML-DSA-44, ML-DSA-65 and ML-DSA-87
   ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)), the lattice-based digital signature
   scheme formerly called Dilithium. HashML-DSA is not included.
@@ -20,30 +19,24 @@ Three packages live here:
 Blood's standard library has none of these in a release yet.
 
 > [!WARNING]
-> **Unaudited. Do not use it in production.** No independent review has been done, and no tool
-> has checked the compiled code for timing leaks. Blood itself is pre-alpha.
+> **Unaudited. Do not use it in production.** Constant-time execution has not been verified.
+> Blood itself is pre-alpha.
 > [docs/security.md](docs/security.md) says exactly what has and has not been checked.
 
 ## Using X-Wing
 
 You need Blood 0.0.28 ([install instructions](https://github.com/anomalyco/blood#get-started)).
 
-X-Wing uses `mlkem` underneath, and both draw random bytes from the system. Blood wants your
-project to approve that for each of them. Add this line to your `package.blood`, inside
-`Package { ... }`:
-
-```blood
-    grants: [Grant { via: ["xwing", "mlkem"], caps: [.Random] }]
-```
-
-Then add the package:
+X-Wing draws its own random bytes. Only `xwing` needs the `Random` grant. Its dependency
+`mlkem_core` needs none.
 
 ```sh
-blood pkg add github:thevilledev/blood-pq@v0.1.0 --path xwing --name xwing --caps Random
+blood pkg add https://github.com/thevilledev/blood-pq.git --branch main --path xwing --name xwing --caps Random
 ```
 
-`@v0.1.0` is a Git tag; a full 40-character commit SHA works in its place. If the `grants`
-line is missing, `blood pkg add` stops and prints it for you.
+These instructions use the current branch because the package split is unreleased.
+To pin a specific commit, replace `--branch main` with `--rev` and its full SHA. If upgrading
+from `v0.1.0`, remove the old `["xwing", "mlkem"]` grant.
 
 ```blood
 namespace app
@@ -75,10 +68,18 @@ pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } {
 ## Using ML-KEM
 
 ```sh
-blood pkg add github:thevilledev/blood-pq@v0.1.0 --path mlkem --name mlkem --caps Random
+blood pkg add https://github.com/thevilledev/blood-pq.git --branch main --path mlkem --name mlkem --caps Random
 ```
 
-`--caps Random` lets the package ask the system for random bytes. It is required.
+`mlkem` needs `--caps Random` for `keygen` and `encapsulate`. If you supply your own
+randomness or only check keys or decapsulate, use [`mlkem_core`](docs/mlkem.md#supplying-the-randomness-yourself)
+instead. It needs no grants.
+
+```sh
+blood pkg add https://github.com/thevilledev/blood-pq.git --branch main --path mlkem_core --name mlkem_core
+```
+
+The following example uses `mlkem` with system randomness.
 
 ```blood
 namespace app
@@ -238,8 +239,8 @@ The keys are random, so the hex differs on every run.
 
 ## How it is tested
 
-`blood test --release` runs 112 tests across `mlkem`, `mldsa`, `xwing`, `acvp`, `wycheproof`,
-and the examples. Both `mlkem` and `mldsa` pass NIST ACVP vectors (450 run, 450 passed; 405
+`blood test --release` runs the workspace tests, including both ML-KEM packages and
+the examples. Both `mlkem` and `mldsa` pass NIST ACVP vectors (450 run, 450 passed; 405
 ML-DSA pre-hash/internal-interface vectors skipped) and
 [Wycheproof](https://github.com/C2SP/wycheproof) vectors (4,348 run, 4,348 passed; 69 ML-DSA
 external-mu vectors skipped). `mldsa` also agrees byte-for-byte with `dilithium-py 1.5.1` on

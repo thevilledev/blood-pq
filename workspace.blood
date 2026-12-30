@@ -1,4 +1,4 @@
 Workspace {
-    members: ["mlkem", "mldsa", "xwing", "p384", "composite", "wycheproof", "acvp", "examples/*"]
+    members: ["mlkem_core", "mlkem", "mldsa", "xwing", "p384", "composite", "wycheproof", "acvp", "examples/*"]
     toolchain: "0.0.28"
 }

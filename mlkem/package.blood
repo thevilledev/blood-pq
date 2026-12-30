@@ -8,4 +8,5 @@ Package {
     version: "0.1.0"
     src: "src"
     caps: [.Random]
+    deps: [Dep { name: "mlkem_core" }]
 }

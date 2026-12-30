@@ -170,8 +170,8 @@ test "sizes are the ones in the draft" {
     assert ENCAPS_KEY_LEN == 1216
     assert CIPHERTEXT_LEN == 1120
     assert SHARED_SECRET_LEN == 32
-    assert ENCAPS_KEY_LEN == mlkem.ParamSet.Mlkem768.encaps_key_len() + 32
-    assert CIPHERTEXT_LEN == mlkem.ParamSet.Mlkem768.ciphertext_len() + 32
+    assert ENCAPS_KEY_LEN == mlkem_core.ParamSet.Mlkem768.encaps_key_len() + 32
+    assert CIPHERTEXT_LEN == mlkem_core.ParamSet.Mlkem768.ciphertext_len() + 32
     assert std.text.from_utf8_slice(LABEL)? == "\\.//^\\"
 }
 
@@ -200,17 +200,17 @@ test "the encapsulation key is an ML-KEM-768 key followed by an X25519 key" (see
     // and the next 32 are the X25519 secret.
     let stretched: [u8; 96] = [0u8; 96]
     std.crypto.shake256_into(decaps_key, mut stretched)
-    let mlkem_keys = mlkem.keygen_from_seed(.Mlkem768, bytes64_of(std.enc.hex_str(stretched[0..64])))
+    let mlkem_keys = mlkem_core.keygen_from_seed(.Mlkem768, bytes64_of(std.enc.hex_str(stretched[0..64])))
     assert public[0..1184] == mlkem_keys.encaps_key
     assert public[1184..1216] == std.crypto.x25519_public(array32(stretched[64..96]))
-    mlkem.check_encaps_key(.Mlkem768, public[0..1184])?
+    mlkem_core.check_encaps_key(.Mlkem768, public[0..1184])?
 }
 
 test "the ciphertext is an ML-KEM-768 ciphertext followed by an X25519 key" (seed: u64) {
     let public = encaps_key(test_key(seed))
     let eseed = bytes64_of(std.enc.hex_str(std.rand.stream_bytes(seed + 200, 64)))
     let sent = encapsulate_deterministic(public, eseed)?
-    let mlkem_sent = mlkem.encapsulate_deterministic(.Mlkem768, public[0..1184], array32(eseed[0..32]))?
+    let mlkem_sent = mlkem_core.encapsulate_deterministic(.Mlkem768, public[0..1184], array32(eseed[0..32]))?
     assert sent.ciphertext[0..1088] == mlkem_sent.ciphertext
     assert sent.ciphertext[1088..1120] == std.crypto.x25519_public(array32(eseed[32..64]))
     // The combined secret is neither component's secret.

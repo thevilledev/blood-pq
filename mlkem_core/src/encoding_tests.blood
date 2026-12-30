@@ -1,5 +1,5 @@
 /// Tests for the byte encodings.
-namespace mlkem
+namespace mlkem_core
 
 priv const WIDTHS: [u64; 6] = [1, 4, 5, 10, 11, 12]
 
@@ -90,11 +90,23 @@ test "compressing and encoding match the reference for every ciphertext width" {
     }
 }
 
-test "a message survives being spread over a polynomial and read back" (seed: u64) {
+test "direct message encoding matches the one-bit polynomial operations" (seed: u64) {
     let m = std.rand.stream_bytes(seed + 900, 32)
     let spread = poly_decompress(1, byte_decode(1, m))
     for i in 0..N { assert spread[i] == 0 || spread[i] == 1665 }
-    let back: [u8; 32] = [0u8; 32]
-    byte_encode(1, poly_compress(1, spread), mut back)
-    assert back == m
+    let recovered: [u8; 32] = [0xffu8; 32]
+    for initial in [POLY_ZERO, [3328u16; 256], random_poly(seed)] {
+        let expected = initial
+        poly_add(mut expected, spread)
+        let v = initial
+        add_message(mut v, m)
+        assert v == expected
+
+        let back: [u8; 32] = [0u8; 32]
+        byte_encode(1, poly_compress(1, v), mut back)
+        read_message(v, mut recovered)
+        assert recovered == back
+    }
+    read_message(spread, mut recovered)
+    assert recovered == m
 }

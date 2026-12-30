@@ -1,6 +1,6 @@
 /// Tests for arithmetic modulo q. These compare against `/` and `%`, which the
 /// code under test avoids.
-namespace mlkem
+namespace mlkem_core
 
 /// `floor(2^d * x / q + 1/2) mod 2^d`, written the slow, obvious way.
 priv fn compress_by_division(d: u64, x: u64) -> u64 { ((2 * (x << d) + Q) / (2 * Q)) % (1 << d) }

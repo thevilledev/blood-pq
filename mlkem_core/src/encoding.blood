@@ -1,5 +1,28 @@
 /// Turning polynomials into bytes and back (FIPS 203 §4.2.1).
-namespace mlkem
+namespace mlkem_core
+
+priv fn bit_at(data: [u8], index: u64) -> u64 { (data[index / 8].to_u64() >> (index % 8)) & 1 }
+
+/// Algorithm 14 adds Decompress_1(ByteDecode_1(m)) to v. Consume each bit
+/// immediately so neither the decoded bits nor mu needs a stack array.
+priv fn add_message(mut v: [u16; 256], m: [u8]) requires m.len == 32 {
+    for i in 0..N {
+        let mu = decompress(1, bit_at(m, i).to_u16())
+        v[i] = fq_add(v[i], mu)
+    }
+}
+
+/// Algorithm 15 returns ByteEncode_1(Compress_1(w)). Pack each byte directly
+/// into the caller's buffer, without a polynomial of recovered bits.
+priv fn read_message(w: [u16; 256], mut m: [u8]) requires m.len == 32 {
+    for i in 0..32 {
+        let byte = 0u8
+        for j in 0..8 {
+            byte |= compress(1, w[8 * i + j]).to_u8() << j.to_u8()
+        }
+        m[i] = byte
+    }
+}
 
 /// Algorithm 5: writes the low `d` bits of each coefficient, one after another,
 /// lowest bit first. `out` must be `32 * d` bytes.

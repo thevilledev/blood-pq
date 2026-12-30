@@ -1,6 +1,6 @@
 # Security notes
 
-What the `mlkem`, `mldsa` and `xwing` packages protect against, what they do not, and what has
+What the ML-KEM, ML-DSA and X-Wing packages protect against, what they do not, and what has
 actually been checked. Read this before relying on any of them for anything.
 
 ## Status
@@ -8,7 +8,7 @@ actually been checked. Read this before relying on any of them for anything.
 **Unaudited. Do not use it in production.**
 
 - No independent review has been done.
-- No tool has examined the compiled code for timing leaks.
+- Constant-time execution of the compiled packages has not been verified.
 - Blood is pre-alpha (pinned to 0.0.28). Its compiler and standard library, including the SHA-3
   and X25519 code these packages rely on, are themselves unaudited.
 - X-Wing is specified in an Internet-Draft, not a finished standard.
@@ -44,20 +44,34 @@ Correctness, by comparison with standard vector suites and independent implement
 
 [testing.md](testing.md) describes each of these and how to repeat it.
 
+### Targeted ML-KEM regression checks
+
+For [issue #2](https://github.com/thevilledev/blood-pq/issues/2), all three parameter sets
+were checked in Linux x86-64 release builds under Docker emulation on macOS arm64
+with Blood 0.0.28 and Clang 18.1.3.
+
+- The original stack probe found no complete 512-byte `mu` pattern before encapsulation,
+  after encapsulation or after decapsulation. The probe cannot rule out partial copies.
+- A reproduction of the reported Valgrind procedure used Blood's Memcheck shim with the
+  message and secret portions of the decapsulation key marked undefined. Memcheck 3.22.0
+  flagged the bit counts in `sample_poly_cbd`. After the [bounded sums](design.md#sampling)
+  switched to `wrapping_add`, each run reported zero errors. The reporter's original
+  Valgrind driver was unavailable.
+
+These results cover the fixed inputs in [PR #4](https://github.com/thevilledev/blood-pq/pull/4).
+They do not establish constant-time execution or complete erasure.
+
 ## What has not been checked
 
-- **Compiled-code constant-time verification (`binsec` and `ctgrind`).** Blood's `tools/binsec`
-  (`binsec -sse -checkct` with Bitwuzla) and `tools/ctgrind` (Valgrind) harnesses live in the
-  `anomalyco/blood` repository and target Blood's `std.crypto` and `pkg/tls`. Neither `binsec`
-  nor `valgrind` is installed in the test environment, so neither harness could be run against
-  `mlkem`, `mldsa` or `xwing`.
+- **Compiled-code constant-time verification.** The workspace has no automated `binsec` or
+  `ctgrind` checks.
 - **HashML-DSA and internal/external-mu ML-DSA interfaces** are not implemented and their ACVP
   and Wycheproof vectors are skipped.
 - X-Wing has no Wycheproof vectors of its own. The X-Wing checks there are built from the
   X25519 vectors and cover that half of the scheme, not the whole.
 - The X-Wing draft's text was not available while `xwing` was written. Its first test vector
   was reproduced from its known shared secret; its other vectors were not compared.
-- Platforms other than Linux x86-64.
+- The stack and Memcheck regressions on other targets.
 - Fault attacks, power analysis and other physical attacks. Nothing here defends against them.
 
 ## Timing
@@ -89,11 +103,11 @@ The loops and branches that remain depend on public values: the parameter set, l
 rejection sampling of the public matrix from the public seed, and the number of ML-DSA signing
 attempts.
 
-**This is a property of the source, not a measured property of the program.** A compiler may
-turn masked arithmetic back into a branch, and neither `binsec` nor `ctgrind` has been run
-against the compiled binaries. Blood also checks arithmetic for overflow and array indices for
-range. The indices here are public and the overflow checks never fire, so neither should leak,
-but that too is reasoning and not measurement.
+Blood can emit overflow checks even when the arithmetic is in range. The Valgrind report
+identified checks involving secret operands in ML-KEM's `fq_sub` and `compress`. Both now
+use `@overflow(wrap)`. The [input bounds](design.md#dividing-by-q-without-dividing) ensure
+the results fit. A compiler can still turn masked arithmetic into a branch, so the source
+alone cannot guarantee constant-time execution.
 
 ## Input checking
 
@@ -128,8 +142,9 @@ failure there as the sign of a bad ciphertext.
 system's generator, and fail if it returns fewer. The security of every key and every shared
 secret rests on those bytes.
 
-`keygen_from_seed` and `encapsulate_deterministic` take the bytes from the caller. A seed or
-`m` that is predictable, or reused, gives no security.
+`mlkem_core` has no host capabilities. Its `keygen_from_seed` and `encapsulate_deterministic`
+take the bytes from the caller. Use unpredictable seeds and fresh, uniformly random `m`
+values. The full `mlkem` package delegates its deterministic calls to this same code.
 
 ## Wiping
 
@@ -137,9 +152,12 @@ The packages wipe the long-lived secret working values they hold by name: seeds,
 vectors, decrypted messages, ML-DSA `s1`, `s2`, `t0`, `y`, every rejected `z` vector, `r0`,
 `cs1`, `cs2`, `ct0`, `rho_prime`, `K`, and hash outputs that contain key material.
 
-It does not, and cannot, wipe everything. Blood passes arrays by value, so secret polynomials
-are copied into callee frames and temporaries that the code has no name for. Treat wiping here
-as best effort.
+ML-KEM adds the message to the ciphertext polynomial one bit at a time during encapsulation
+and re-encryption. This avoids creating the 512-byte `mu` array reported in issue #2.
+Decryption packs the message directly into the hash input, which is wiped after re-encryption.
+
+Wiping is best effort. The compiler can still create copies in registers, stack frames and
+other temporaries that the code has no name for.
 
 What a function returns is yours to wipe: the `decaps_key` vector, the `shared_secret` array,
 the ML-DSA `seed` array, and any expanded secret key or seed you supplied.
@@ -148,7 +166,7 @@ the ML-DSA `seed` array, and any expanded secret key or seed you supplied.
 ## X-Wing
 
 X-Wing's shared secret is meant to stay secret if either ML-KEM-768 or X25519 does. In this
-package the ML-KEM half is `mlkem`, so everything above applies to it. The X25519 half is
+package the ML-KEM half is `mlkem_core`, so everything above applies to it. The X25519 half is
 Blood's standard library; this package has not examined that code, though it passes every
 Wycheproof X25519 vector. The two secrets are hashed together with the one-time X25519 public
 key, the receiver's X25519 public key and a fixed label.

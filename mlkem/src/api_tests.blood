@@ -1,0 +1,66 @@
+namespace mlkem
+
+priv const ALL_SETS: [ParamSet; 3] = [ParamSet.Mlkem512, ParamSet.Mlkem768, ParamSet.Mlkem1024]
+
+test "the mlkem API preserves the core's keys, ciphertexts and shared secrets" {
+    let sets = [mlkem_core.ParamSet.Mlkem512, .Mlkem768, .Mlkem1024]
+    for i in 0..3 {
+        let set = ALL_SETS[i]
+        let core = sets[i]
+        assert set.name() == core.name()
+        assert set.encaps_key_len() == core.encaps_key_len()
+        assert set.decaps_key_len() == core.decaps_key_len()
+        assert set.ciphertext_len() == core.ciphertext_len()
+
+        let keys = keygen_from_seed(set, [7u8; 64])
+        let expected = mlkem_core.keygen_from_seed(core, [7u8; 64])
+        assert keys.encaps_key == expected.encaps_key
+        assert keys.decaps_key == expected.decaps_key
+        check_encaps_key(set, keys.encaps_key)?
+        check_decaps_key(set, keys.decaps_key)?
+
+        let sent = encapsulate_deterministic(set, keys.encaps_key, [9u8; 32])?
+        let reference = mlkem_core.encapsulate_deterministic(core, expected.encaps_key, [9u8; 32])?
+        assert sent.ciphertext == reference.ciphertext
+        assert sent.shared_secret == reference.shared_secret
+        assert decapsulate(set, keys.decaps_key, reference.ciphertext)? == reference.shared_secret
+        let damaged = sent.ciphertext.clone()
+        damaged[0] ^= 1
+        assert decapsulate(set, keys.decaps_key, damaged)? == mlkem_core.decapsulate(core, expected.decaps_key, damaged)?
+    }
+}
+
+test "the mlkem API preserves the three input errors" {
+    let keys = keygen_from_seed(.Mlkem768, [7u8; 64])
+    assert try { check_encaps_key(.Mlkem768, [])?; false } catch { e => e == .BadEncapsKey }
+    assert try { check_decaps_key(.Mlkem768, [])?; false } catch { e => e == .BadDecapsKey }
+    assert try {
+        let _ = encapsulate_deterministic(.Mlkem768, [], [9u8; 32])?
+        false
+    } catch { e => e == .BadEncapsKey }
+    assert try {
+        let _ = decapsulate(.Mlkem768, [], [])?
+        false
+    } catch { e => e == .BadDecapsKey }
+    assert try {
+        let _ = decapsulate(.Mlkem768, keys.decaps_key, [])?
+        false
+    } catch { e => e == .BadCiphertext }
+}
+
+test "both sides get the same secret from fresh random keys" {
+    provide { std.sys.Random.Live } {
+        for set in ALL_SETS {
+            let keys = keygen(set)?
+            let sent = encapsulate(set, keys.encaps_key)?
+            assert decapsulate(set, keys.decaps_key, sent.ciphertext)? == sent.shared_secret
+
+            // Fresh randomness every time: new keys, new ciphertext, new secret.
+            let other_keys = keygen(set)?
+            let sent_again = encapsulate(set, keys.encaps_key)?
+            assert other_keys.encaps_key != keys.encaps_key
+            assert sent_again.ciphertext != sent.ciphertext
+            assert sent_again.shared_secret != sent.shared_secret
+        }
+    }
+}

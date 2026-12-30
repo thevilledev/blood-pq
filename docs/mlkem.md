@@ -1,7 +1,7 @@
 # mlkem API reference
 
-Everything is in the `mlkem` namespace. Blood has no imports: once the package is added to
-your project, write `mlkem.keygen(...)` and so on.
+The full API lives in `mlkem`. The [`mlkem_core` package](#supplying-the-randomness-yourself)
+offers the same deterministic operations without any host access.
 
 ## At a glance
 
@@ -223,17 +223,23 @@ The package wipes its own working copies of secrets where it can.
 ## Supplying the randomness yourself
 
 `keygen` and `encapsulate` are the two functions that draw random bytes. Each has a twin that
-takes the bytes from the caller, for known-answer tests and for protocols that derive them:
+takes the bytes from the caller, for known-answer tests and for protocols that derive them.
+
+For deterministic use, depend on `mlkem_core` alone. In this workspace, the dependency is
+`Dep { name: "mlkem_core" }`, even for a package with `caps: []`. For a Git dependency, use
+the [installation command](../README.md#using-ml-kem). The old `v0.1.0` tag predates this split.
 
 ```blood
 // seed: [u8; 64] and m: [u8; 32], both secret and from a cryptographic random source
-let keys = mlkem.keygen_from_seed(.Mlkem768, seed)
-let sent = mlkem.encapsulate_deterministic(.Mlkem768, their_encaps_key, m)?
+let keys = mlkem_core.keygen_from_seed(.Mlkem768, seed)
+let sent = mlkem_core.encapsulate_deterministic(.Mlkem768, keys.encaps_key, m)?
+let secret = mlkem_core.decapsulate(.Mlkem768, keys.decaps_key, sent.ciphertext)?
 ```
 
-The package still has to be added with `--caps Random`, even by a project that only calls these
-two: Blood checks every function of a fetched package against the access it was granted, and
-`keygen` and `encapsulate` need the system's random source.
+Use a fresh, uniformly random `m` for every encapsulation. The core also exposes
+`check_encaps_key`, `check_decaps_key`, the size constants and the methods on `ParamSet`.
+Types such as `mlkem_core.ParamSet` and `mlkem_core.Error` belong to the core namespace.
+Existing callers can keep using the full `mlkem` API and its types with `--caps Random`.
 
 ## Working with other implementations
 

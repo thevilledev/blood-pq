@@ -1,10 +1,9 @@
 # Design
 
-How the `mlkem` package implements FIPS 203 and the `xwing` package implements X-Wing, and why
-they are written the way they are. Read this before changing anything under `mlkem/src` or
-`xwing/src`.
+This page describes the design of ML-KEM and X-Wing. Read it before changing anything under
+`mlkem_core/src`, `mlkem/src` or `xwing/src`.
 
-Everything up to [X-Wing](#x-wing) is about `mlkem`. [Speed](#speed) and
+Everything up to [X-Wing](#x-wing) is about ML-KEM. [Speed](#speed) and
 [What was left out](#what-was-left-out) close the page.
 
 ## Goals
@@ -36,7 +35,10 @@ From the bottom layer up:
 - `mlkem.blood` is the KEM, the input checks and the public API (§6 and §7, Algorithms 16
   to 21).
 
-The layers only call downward. `mlkem.blood` is the only file with anything public.
+These files live in `mlkem_core/src`. Only `mlkem.blood` exposes public items. The
+`mlkem` package adds `keygen` and `encapsulate` with system randomness and forwards the
+deterministic calls. It keeps its original public types so existing callers need no new
+dependency or changes to their error handling.
 
 ## One API for three sizes
 
@@ -94,6 +96,10 @@ range and fixes the quotient. No input comes near 2^32: the largest is `3328^2`,
 The masked subtraction takes no branch. `rest - q` wraps around exactly when `rest` is below q,
 which sets its top bit; that bit is stretched into a mask that adds q back.
 
+`fq_sub` and `compress` also use `@overflow(wrap)` to suppress overflow checks on secret
+operands. Their results fit without wrapping. For reduced inputs, `a + q - b` lies between
+1 and `2q - 1`. The largest compression numerator is `(3328 << 11) + 1664`, below 2^23.
+
 The tests compare `div_rem_q` with `/` and `%` on every 16-bit input, around multiples of q
 across the whole 32-bit range, and on random inputs.
 
@@ -127,6 +133,12 @@ modulo `X^256 + 1`.
 them bit by bit; the code keeps a small buffer of pending bits and moves whole bytes, which
 gives the same output several times faster. Loop counts depend only on `d`.
 
+The secret message uses a one-bit encoding. In Algorithm 14, `add_message` reads each
+bit lowest first, decompresses it to 0 or 1665 and adds it to the corresponding coefficient
+of `v`. In Algorithm 15, `read_message` packs the compressed coefficients straight into
+the first 32 bytes of the hash input. Neither path builds an array of the message bits or
+the expanded polynomial `mu`.
+
 Twelve-bit values can be as large as 4095, and the standard says to reduce them modulo q when
 decoding. `byte_decode` reduces every value; for the narrower widths that changes nothing.
 
@@ -140,8 +152,9 @@ below q.
 12-bit numbers from every three bytes, and keeps the ones below q until it has 256. How many
 it rejects depends on the seed `rho`, which is public: it is part of the encapsulation key.
 
-`sample_poly_cbd` (Algorithm 8) is written bit by bit, as in the standard, for either noise
-width. It only adds and subtracts bits; nothing branches on them.
+`sample_poly_cbd` (Algorithm 8) counts two groups of `eta` bits and subtracts the counts.
+Each count is at most 3. Using `wrapping_add` for these two sums avoids overflow checks
+on secret bits while keeping the checks on the public index arithmetic.
 
 `sample_noise` is the pair the standard always uses together: SHAKE256 over a seed and a
 counter byte, fed to `sample_poly_cbd`.
@@ -160,7 +173,7 @@ paths do the same work.
 
 ## X-Wing
 
-`xwing/src/xwing.blood` is the whole scheme: under two hundred lines on top of `mlkem` and the
+`xwing/src/xwing.blood` implements X-Wing using `mlkem_core` and the
 standard library's X25519, SHAKE256 and SHA3-256. It follows the pseudocode of
 draft-connolly-cfrg-xwing-kem function by function: `expand` is the draft's
 `expandDecapsulationKey`, `combine` its `Combiner`, `encaps_key` the public half of
@@ -176,7 +189,7 @@ Choices worth knowing about:
   secrets. Left out for now.
 - **Fixed-size arrays in the API.** X-Wing has one size, so keys and ciphertexts are
   `[u8; 1216]`, `[u8; 1120]` and `[u8; 32]`, and the compiler checks lengths. Underneath, the
-  calls into `mlkem` still return vectors.
+  calls into `mlkem_core` still return vectors.
 - **Low-order X25519 points are refused**, which is the one place the package is stricter than
   the draft's pseudocode. Key agreement goes through `std.crypto.x25519_shared`, which fails
   when the result is all zeros; `encapsulate` reports that as `BadEncapsKey` and `decapsulate`
@@ -187,8 +200,8 @@ Choices worth knowing about:
   only refuse a key or ciphertext that is not well-formed, and here the key was just generated
   and the length is fixed by the type. The code still has to give that case a value, and uses
   zeros.
-- **Randomness is drawn by `xwing`**, 64 bytes per encapsulation, and handed to `mlkem`'s
-  deterministic functions. `mlkem`'s own random functions are not used.
+- **Randomness is drawn by `xwing`**, 64 bytes per encapsulation. It supplies the
+  ML-KEM randomness to `mlkem_core`, which needs no host access.
 
 ## ML-DSA
 
