@@ -152,8 +152,9 @@ below q.
 12-bit numbers from every three bytes, and keeps the ones below q until it has 256. How many
 it rejects depends on the seed `rho`, which is public: it is part of the encapsulation key.
 
-`sample_poly_cbd` (Algorithm 8) is written bit by bit, as in the standard, for either noise
-width. It only adds and subtracts bits; nothing branches on them.
+`sample_poly_cbd` (Algorithm 8) counts two groups of `eta` bits and subtracts the counts.
+Each count is at most 3. Using `wrapping_add` for these two sums avoids overflow checks
+on secret bits while keeping the checks on the public index arithmetic.
 
 `sample_noise` is the pair the standard always uses together: SHAKE256 over a seed and a
 counter byte, fed to `sample_poly_cbd`.

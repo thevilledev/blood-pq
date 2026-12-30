@@ -44,18 +44,34 @@ Correctness, by comparison with standard vector suites and independent implement
 
 [testing.md](testing.md) describes each of these and how to repeat it.
 
+### Targeted ML-KEM regression checks
+
+For [issue #2](https://github.com/thevilledev/blood-pq/issues/2), all three parameter sets
+were checked in Linux x86-64 release builds under Docker emulation on macOS arm64
+with Blood 0.0.28 and Clang 18.1.3.
+
+- The original stack probe found no complete 512-byte `mu` pattern before encapsulation,
+  after encapsulation or after decapsulation. The probe cannot rule out partial copies.
+- A reproduction of the reported Valgrind procedure used Blood's Memcheck shim with the
+  message and secret portions of the decapsulation key marked undefined. Memcheck 3.22.0
+  flagged the bit counts in `sample_poly_cbd`. After the [bounded sums](design.md#sampling)
+  switched to `wrapping_add`, each run reported zero errors. The reporter's original
+  Valgrind driver was unavailable.
+
+These results cover the fixed inputs in [PR #4](https://github.com/thevilledev/blood-pq/pull/4).
+They do not establish constant-time execution or complete erasure.
+
 ## What has not been checked
 
 - **Compiled-code constant-time verification.** The workspace has no automated `binsec` or
-  `ctgrind` checks. A contributor ran a targeted Valgrind check of ML-KEM on Linux x86-64
-  with Blood 0.0.26 and reported the results in [issue #2](https://github.com/thevilledev/blood-pq/issues/2).
+  `ctgrind` checks.
 - **HashML-DSA and internal/external-mu ML-DSA interfaces** are not implemented and their ACVP
   and Wycheproof vectors are skipped.
 - X-Wing has no Wycheproof vectors of its own. The X-Wing checks there are built from the
   X25519 vectors and cover that half of the scheme, not the whole.
 - The X-Wing draft's text was not available while `xwing` was written. Its first test vector
   was reproduced from its known shared secret; its other vectors were not compared.
-- Platforms other than Linux x86-64.
+- The stack and Memcheck regressions on other targets.
 - Fault attacks, power analysis and other physical attacks. Nothing here defends against them.
 
 ## Timing

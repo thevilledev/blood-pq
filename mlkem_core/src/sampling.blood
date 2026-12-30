@@ -49,9 +49,11 @@ priv fn sample_poly_cbd(eta: u64, data: [u8]) -> [u16; 256] requires data.len ==
     for i in 0..N {
         let x: u64 = 0
         let y: u64 = 0
+        // Each count is at most eta (2 or 3). Avoid overflow checks on
+        // secret bits while keeping the public index arithmetic checked.
         for j in 0..eta {
-            x += bit_at(data, 2 * i * eta + j)
-            y += bit_at(data, 2 * i * eta + eta + j)
+            x = x.wrapping_add(bit_at(data, 2 * i * eta + j))
+            y = y.wrapping_add(bit_at(data, 2 * i * eta + eta + j))
         }
         f[i] = fq_sub(x.to_u16(), y.to_u16())
     }
