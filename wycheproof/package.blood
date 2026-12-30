@@ -6,7 +6,7 @@
 // nothing here draws random bytes.
 Package {
     name: "wycheproof"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "wycheproof.main"
     caps: [.Env, .Fs, .Stdio, .Random]
     deps: [

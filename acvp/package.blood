@@ -6,7 +6,7 @@
 // .Fs) and prints a summary (.Stdio).
 Package {
     name: "acvp"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "acvp.main"
     caps: [.Env, .Fs, .Stdio, .Random]
     deps: [

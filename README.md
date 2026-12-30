@@ -31,12 +31,10 @@ X-Wing draws its own random bytes. Only `xwing` needs the `Random` grant. Its de
 `mlkem_core` needs none.
 
 ```sh
-blood pkg add https://github.com/thevilledev/blood-pq.git --branch main --path xwing --name xwing --caps Random
+blood pkg add github:thevilledev/blood-pq@v0.1.1 --path xwing --name xwing --caps Random
 ```
 
-These instructions use the current branch because the package split is unreleased.
-To pin a specific commit, replace `--branch main` with `--rev` and its full SHA. If upgrading
-from `v0.1.0`, remove the old `["xwing", "mlkem"]` grant.
+If upgrading from `v0.1.0`, remove the old `["xwing", "mlkem"]` grant.
 
 ```blood
 namespace app
@@ -68,7 +66,7 @@ pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } {
 ## Using ML-KEM
 
 ```sh
-blood pkg add https://github.com/thevilledev/blood-pq.git --branch main --path mlkem --name mlkem --caps Random
+blood pkg add github:thevilledev/blood-pq@v0.1.1 --path mlkem --name mlkem --caps Random
 ```
 
 `mlkem` needs `--caps Random` for `keygen` and `encapsulate`. If you supply your own
@@ -76,7 +74,7 @@ randomness or only check keys or decapsulate, use [`mlkem_core`](docs/mlkem.md#s
 instead. It needs no grants.
 
 ```sh
-blood pkg add https://github.com/thevilledev/blood-pq.git --branch main --path mlkem_core --name mlkem_core
+blood pkg add github:thevilledev/blood-pq@v0.1.1 --path mlkem_core --name mlkem_core
 ```
 
 The following example uses `mlkem` with system randomness.
