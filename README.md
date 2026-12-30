@@ -20,8 +20,8 @@ Three packages live here:
 Blood's standard library has none of these in a release yet.
 
 > [!WARNING]
-> **Unaudited. Do not use it in production.** No independent review has been done, and no tool
-> has checked the compiled code for timing leaks. Blood itself is pre-alpha.
+> **Unaudited. Do not use it in production.** Constant-time execution has not been verified.
+> Blood itself is pre-alpha.
 > [docs/security.md](docs/security.md) says exactly what has and has not been checked.
 
 ## Using X-Wing

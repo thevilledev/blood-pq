@@ -58,8 +58,6 @@ priv fn sample_poly_cbd(eta: u64, data: [u8]) -> [u16; 256] requires data.len ==
     f
 }
 
-priv fn bit_at(data: [u8], index: u64) -> u64 { (data[index / 8].to_u64() >> (index % 8)) & 1 }
-
 /// One secret small polynomial: `SamplePolyCBD_eta(PRF_eta(seed, counter))`,
 /// where PRF is SHAKE256 over the 32-byte seed followed by the counter byte.
 priv fn sample_noise(eta: u64, seed: [u8], counter: u8) -> [u16; 256] requires seed.len == 32 {

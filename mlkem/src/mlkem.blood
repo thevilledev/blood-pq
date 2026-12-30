@@ -215,11 +215,9 @@ priv fn decaps_internal(p: Params, dk: [u8], c: [u8]) -> [u8; 32] {
     let h = dk[at.hash..at.z]
     let z = dk[at.z..at.end]
 
-    let m = kpke_decrypt(p, dk_pke, c)
-
-    // (K', r') = G(m' || h)
+    // (K', r') = G(m' || h). Recover m' directly into the buffer we wipe.
     let g_input: [u8; 64] = [0u8; 64]
-    copy_bytes(mut g_input[0..32], m)
+    kpke_decrypt(p, dk_pke, c, mut g_input[0..32])
     copy_bytes(mut g_input[32..64], h)
     let key_and_r = std.crypto.sha3_512(g_input)
 
@@ -232,13 +230,12 @@ priv fn decaps_internal(p: Params, dk: [u8], c: [u8]) -> [u8; 32] {
     j.wipe()
 
     let again: [u8; 1568] = [0u8; 1568] // room for the longest ciphertext, ML-KEM-1024's
-    kpke_encrypt(p, ek, m, key_and_r[32..64], mut again[0..c.len()])
+    kpke_encrypt(p, ek, g_input[0..32], key_and_r[32..64], mut again[0..c.len()])
     let difference: u64 = 0
     for i in 0..c.len() { difference |= (c[i] ^ again[i]).to_u64() }
     let matches = std.crypto.ct_is_zero_u64(difference)
     std.crypto.ct_copy_if(matches.to_u8(), mut shared_secret, key_and_r[0..32])
 
-    std.mem.volatile_zero_slice(mut m)
     std.mem.volatile_zero_slice(mut g_input)
     std.mem.volatile_zero_slice(mut key_and_r)
     std.mem.volatile_zero_slice(mut again)

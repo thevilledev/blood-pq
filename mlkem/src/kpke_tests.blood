@@ -13,13 +13,16 @@ test "decrypting an encryption returns the message, for every parameter set" (se
         let c: Vec<u8> = Vec.filled(set.ciphertext_len(), 0u8)
         kpke_keygen(p, d, mut ek, mut dk)
         kpke_encrypt(p, ek, m, r, mut c)
-        assert kpke_decrypt(p, dk, c) == m
+        let recovered: [u8; 32] = [0u8; 32]
+        kpke_decrypt(p, dk, c, mut recovered)
+        assert recovered == m
 
         // Different randomness hides the same message behind a different ciphertext.
         let c_again: Vec<u8> = Vec.filled(set.ciphertext_len(), 0u8)
         kpke_encrypt(p, ek, m, d, mut c_again)
         assert c_again != c
-        assert kpke_decrypt(p, dk, c_again) == m
+        kpke_decrypt(p, dk, c_again, mut recovered)
+        assert recovered == m
     }
 }
 
@@ -33,7 +36,9 @@ test "the all-zero and all-one messages survive" {
         for fill in [0x00u8, 0xff] {
             let m: [u8; 32] = [fill; 32]
             kpke_encrypt(p, ek, m, [2u8; 32], mut c)
-            assert kpke_decrypt(p, dk, c) == m
+            let recovered: [u8; 32] = [0xffu8; 32]
+            kpke_decrypt(p, dk, c, mut recovered)
+            assert recovered == m
         }
     }
 }

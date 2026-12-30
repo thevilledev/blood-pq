@@ -4,7 +4,8 @@
 /// that range and returns elements in that range.
 ///
 /// Nothing here uses a division instruction or chooses a path from a value,
-/// because the values are often secret. See `docs/security.md`.
+/// because the values are often secret. Use wrapping arithmetic where Blood
+/// would otherwise branch on an overflow check. See `docs/security.md`.
 namespace mlkem
 
 priv const Q: u64 = 3329
@@ -38,11 +39,15 @@ priv fn fq_reduce(x: u64) -> u16 {
 
 priv fn fq_add(a: u16, b: u16) -> u16 { fq_reduce(a.to_u64() + b.to_u64()) }
 
+// For reduced inputs, 1 <= a + q - b <= 2q - 1.
+@overflow(wrap)
 priv fn fq_sub(a: u16, b: u16) -> u16 { fq_reduce(a.to_u64() + Q - b.to_u64()) }
 
 priv fn fq_mul(a: u16, b: u16) -> u16 { fq_reduce(a.to_u64() * b.to_u64()) }
 
 /// Compress_d (FIPS 203 §4.2.1): `round(x * 2^d / q) mod 2^d`, halves rounded up.
+/// With x < q and 1 <= d <= 11 the numerator fits in 23 bits.
+@overflow(wrap)
 priv fn compress(d: u64, x: u16) -> u16 {
     let (quotient, _) = div_rem_q((x.to_u64() << d) + HALF_Q)
     (quotient & ((1 << d) - 1)).to_u16()

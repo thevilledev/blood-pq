@@ -94,6 +94,10 @@ range and fixes the quotient. No input comes near 2^32: the largest is `3328^2`,
 The masked subtraction takes no branch. `rest - q` wraps around exactly when `rest` is below q,
 which sets its top bit; that bit is stretched into a mask that adds q back.
 
+`fq_sub` and `compress` also use `@overflow(wrap)` to suppress overflow checks on secret
+operands. Their results fit without wrapping. For reduced inputs, `a + q - b` lies between
+1 and `2q - 1`. The largest compression numerator is `(3328 << 11) + 1664`, below 2^23.
+
 The tests compare `div_rem_q` with `/` and `%` on every 16-bit input, around multiples of q
 across the whole 32-bit range, and on random inputs.
 
@@ -126,6 +130,12 @@ modulo `X^256 + 1`.
 `byte_encode` and `byte_decode` are Algorithms 5 and 6 for any width `d`. The standard describes
 them bit by bit; the code keeps a small buffer of pending bits and moves whole bytes, which
 gives the same output several times faster. Loop counts depend only on `d`.
+
+The secret message uses a one-bit encoding. In Algorithm 14, `add_message` reads each
+bit lowest first, decompresses it to 0 or 1665 and adds it to the corresponding coefficient
+of `v`. In Algorithm 15, `read_message` packs the compressed coefficients straight into
+the first 32 bytes of the hash input. Neither path builds an array of the message bits or
+the expanded polynomial `mu`.
 
 Twelve-bit values can be as large as 4095, and the standard says to reduce them modulo q when
 decoding. `byte_decode` reduces every value; for the narrower widths that changes nothing.

@@ -8,7 +8,7 @@ actually been checked. Read this before relying on any of them for anything.
 **Unaudited. Do not use it in production.**
 
 - No independent review has been done.
-- No tool has examined the compiled code for timing leaks.
+- Constant-time execution of the compiled packages has not been verified.
 - Blood is pre-alpha (pinned to 0.0.28). Its compiler and standard library, including the SHA-3
   and X25519 code these packages rely on, are themselves unaudited.
 - X-Wing is specified in an Internet-Draft, not a finished standard.
@@ -46,11 +46,9 @@ Correctness, by comparison with standard vector suites and independent implement
 
 ## What has not been checked
 
-- **Compiled-code constant-time verification (`binsec` and `ctgrind`).** Blood's `tools/binsec`
-  (`binsec -sse -checkct` with Bitwuzla) and `tools/ctgrind` (Valgrind) harnesses live in the
-  `anomalyco/blood` repository and target Blood's `std.crypto` and `pkg/tls`. Neither `binsec`
-  nor `valgrind` is installed in the test environment, so neither harness could be run against
-  `mlkem`, `mldsa` or `xwing`.
+- **Compiled-code constant-time verification.** The workspace has no automated `binsec` or
+  `ctgrind` checks. A contributor ran a targeted Valgrind check of ML-KEM on Linux x86-64
+  with Blood 0.0.26 and reported the results in [issue #2](https://github.com/thevilledev/blood-pq/issues/2).
 - **HashML-DSA and internal/external-mu ML-DSA interfaces** are not implemented and their ACVP
   and Wycheproof vectors are skipped.
 - X-Wing has no Wycheproof vectors of its own. The X-Wing checks there are built from the
@@ -89,11 +87,11 @@ The loops and branches that remain depend on public values: the parameter set, l
 rejection sampling of the public matrix from the public seed, and the number of ML-DSA signing
 attempts.
 
-**This is a property of the source, not a measured property of the program.** A compiler may
-turn masked arithmetic back into a branch, and neither `binsec` nor `ctgrind` has been run
-against the compiled binaries. Blood also checks arithmetic for overflow and array indices for
-range. The indices here are public and the overflow checks never fire, so neither should leak,
-but that too is reasoning and not measurement.
+Blood can emit overflow checks even when the arithmetic is in range. The Valgrind report
+identified checks involving secret operands in ML-KEM's `fq_sub` and `compress`. Both now
+use `@overflow(wrap)`. The [input bounds](design.md#dividing-by-q-without-dividing) ensure
+the results fit. A compiler can still turn masked arithmetic into a branch, so the source
+alone cannot guarantee constant-time execution.
 
 ## Input checking
 
@@ -137,9 +135,12 @@ The packages wipe the long-lived secret working values they hold by name: seeds,
 vectors, decrypted messages, ML-DSA `s1`, `s2`, `t0`, `y`, every rejected `z` vector, `r0`,
 `cs1`, `cs2`, `ct0`, `rho_prime`, `K`, and hash outputs that contain key material.
 
-It does not, and cannot, wipe everything. Blood passes arrays by value, so secret polynomials
-are copied into callee frames and temporaries that the code has no name for. Treat wiping here
-as best effort.
+ML-KEM adds the message to the ciphertext polynomial one bit at a time during encapsulation
+and re-encryption. This avoids creating the 512-byte `mu` array reported in issue #2.
+Decryption packs the message directly into the hash input, which is wiped after re-encryption.
+
+Wiping is best effort. The compiler can still create copies in registers, stack frames and
+other temporaries that the code has no name for.
 
 What a function returns is yours to wipe: the `decaps_key` vector, the `shared_secret` array,
 the ML-DSA `seed` array, and any expanded secret key or seed you supplied.

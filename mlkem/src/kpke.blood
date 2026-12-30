@@ -112,7 +112,7 @@ priv fn kpke_encrypt(p: Params, ek: [u8], m: [u8], r: [u8], mut c: [u8]) {
     let v = dot(p.k, t_hat, y_hat)
     ntt_inverse(mut v)
     poly_add(mut v, sample_noise(ETA2, r, (2 * p.k).to_u8()))
-    poly_add(mut v, poly_decompress(1, byte_decode(1, m)))
+    add_message(mut v, m)
     byte_encode(p.dv, poly_compress(p.dv, v), mut c[u_bytes * p.k..u_bytes * p.k + 32 * p.dv])
 
     wipe_vec(mut y_hat)
@@ -120,7 +120,7 @@ priv fn kpke_encrypt(p: Params, ek: [u8], m: [u8], r: [u8], mut c: [u8]) {
 }
 
 /// Algorithm 15, K-PKE.Decrypt: recovers the 32-byte message from `c`.
-priv fn kpke_decrypt(p: Params, dk: [u8], c: [u8]) -> [u8; 32] {
+priv fn kpke_decrypt(p: Params, dk: [u8], c: [u8], mut m: [u8]) {
     let u_bytes = 32 * p.du
 
     // w = v - NTT^-1(s_hat . NTT(u))
@@ -137,10 +137,8 @@ priv fn kpke_decrypt(p: Params, dk: [u8], c: [u8]) -> [u8; 32] {
     poly_sub(mut w, product)
 
     // Each coefficient is near 0 for a zero bit and near q / 2 for a one bit.
-    let m: [u8; 32] = [0u8; 32]
-    byte_encode(1, poly_compress(1, w), mut m)
+    read_message(w, mut m)
 
     std.mem.volatile_zero_slice(mut product)
     std.mem.volatile_zero_slice(mut w)
-    m
 }
