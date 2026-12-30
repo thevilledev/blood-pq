@@ -1,6 +1,6 @@
 # composite
 
-SSH composite signature algorithm `ssh-mldsa87-p384` (`draft-ietf-sshm-composite-sigs-04`) for Blood 0.0.25.
+SSH composite signature algorithm `ssh-mldsa87-p384` (`draft-ietf-sshm-composite-sigs-04`) for Blood 0.0.28.
 
 No independent review has been done.
 

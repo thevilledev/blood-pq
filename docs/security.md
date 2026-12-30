@@ -9,7 +9,7 @@ actually been checked. Read this before relying on any of them for anything.
 
 - No independent review has been done.
 - No tool has examined the compiled code for timing leaks.
-- Blood is pre-alpha (pinned to 0.0.25). Its compiler and standard library, including the SHA-3
+- Blood is pre-alpha (pinned to 0.0.28). Its compiler and standard library, including the SHA-3
   and X25519 code these packages rely on, are themselves unaudited.
 - X-Wing is specified in an Internet-Draft, not a finished standard.
 - There is no validation of any kind: no FIPS 140, no CAVP certificate.

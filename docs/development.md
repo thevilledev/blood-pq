@@ -5,11 +5,11 @@ see [testing.md](testing.md).
 
 ## Setup
 
-1. Install Blood 0.0.25, the version `workspace.blood` pins. Blood needs Clang 16 or newer.
+1. Install Blood 0.0.28, the version `workspace.blood` pins. Blood needs Clang 16 or newer.
 
    ```sh
-   curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-   sh install.sh --version 0.0.25
+   curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
+   sh install.sh --version 0.0.28
    export PATH="$HOME/.blood/bin:$PATH"
    ```
 
@@ -17,6 +17,7 @@ see [testing.md](testing.md).
 
    ```sh
    git clone https://github.com/thevilledev/blood-pq && cd blood-pq
+   blood pkg fetch
    blood test --skip-tag slow
    ```
 

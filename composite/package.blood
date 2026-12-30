@@ -5,7 +5,7 @@
 //
 // `caps: [.Random, .Fs]`: `.Random` is used for key generation and hedged
 // ML-DSA-87 signing. `.Fs` is required only because `p384` depends on Blood
-// v0.0.25's `pkg/tls` which declares `.Fs`; `composite` never uses `std.sys.Fs`.
+// v0.0.28's `pkg/tls` which declares `.Fs`; `composite` never uses `std.sys.Fs`.
 Package {
     name: "composite"
     version: "0.1.0"

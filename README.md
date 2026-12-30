@@ -26,7 +26,7 @@ Blood's standard library has none of these in a release yet.
 
 ## Using X-Wing
 
-You need Blood 0.0.25 ([install instructions](https://github.com/anomalyco/blood#get-started)).
+You need Blood 0.0.28 ([install instructions](https://github.com/anomalyco/blood#get-started)).
 
 X-Wing uses `mlkem` underneath, and both draw random bytes from the system. Blood wants your
 project to approve that for each of them. Add this line to your `package.blood`, inside

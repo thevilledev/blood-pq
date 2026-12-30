@@ -1,6 +1,6 @@
 /// NIST P-384 (secp384r1) ECDH and ECDSA with SHA-384.
 ///
-/// Thin adapter over Blood v0.0.25's `pkg/tls` P-384 constant-time arithmetic:
+/// Thin adapter over Blood v0.0.28's `pkg/tls` P-384 constant-time arithmetic:
 /// - ECDH: SEC 1 §3.3.1, NIST SP 800-56A Rev. 3 §5.7.1.2, RFC 5656 §4, RFC 10042 §2.3.2
 /// - ECDSA with SHA-384: FIPS 186-5 §6.4, RFC 6979 §3.2, RFC 5656 §3.1.2
 /// - Public point encoding: uncompressed `0x04 || X || Y` (97 bytes) only (SEC 1 §2.3.3).
