@@ -118,3 +118,38 @@ test "ML-DSA Wycheproof runner reports wrong answers and skips internal mu vecto
     let vt = run_mldsa_vectors(ver_doc, .Verify, .Mldsa87)?
     assert vt.passed == 1 && vt.failed.len() == 1 && vt.failed[0] == 2
 }
+
+test "Wycheproof refuses empty or malformed group and test lists" {
+    for value in ["[]", "null", "{}", "0"] {
+        let groups = std.json.Value.parse("{\"testGroups\":$value}")?
+        let tests = std.json.Value.parse("{\"testGroups\":[{\"tests\":$value}]}")?
+        for doc in [groups, tests] {
+            assert try {
+                let _ = run_vectors(doc, .KeyGen, .Mlkem768)?
+                false
+            } catch { Unreadable.Shape { .. } => true }
+            assert try {
+                let _ = run_mldsa_vectors(doc, .Verify, .Mldsa87)?
+                false
+            } catch { Unreadable.Shape { .. } => true }
+        }
+    }
+}
+
+test "Wycheproof checks the declared count including skipped cases" {
+    let v = rfc7748_vector(1, RFC7748_SHARED)
+    let short = std.json.Value.parse("{\"numberOfTests\":2,\"testGroups\":[{\"tests\":[$v]}]}")?
+    assert try {
+        let _ = run_vectors(short, .X25519, .Mlkem768)?
+        false
+    } catch { Unreadable.Shape { .. } => true }
+
+    let groups = "[{\"tests\":[{\"tcId\":1,\"mu\":\"00\"}]}]"
+    let skipped = std.json.Value.parse("{\"numberOfTests\":1,\"testGroups\":$groups}")?
+    assert run_mldsa_vectors(skipped, .Verify, .Mldsa87)?.skipped == 1
+    let truncated = std.json.Value.parse("{\"numberOfTests\":2,\"testGroups\":$groups}")?
+    assert try {
+        let _ = run_mldsa_vectors(truncated, .Verify, .Mldsa87)?
+        false
+    } catch { Unreadable.Shape { .. } => true }
+}

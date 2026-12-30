@@ -66,3 +66,18 @@ test "ACVP ML-DSA keyGen and sigVer report passes, failures and skips" {
     let sv_tally = run_acvp(sv_prompt, sv_expected, .MldsaSigVer)?
     assert sv_tally.passed == 1 && sv_tally.failed.len() == 1 && sv_tally.failed[0] == 2 && sv_tally.skipped == 1
 }
+
+test "ACVP refuses empty or malformed group and test lists" {
+    for value in ["[]", "null", "{}", "0"] {
+        let groups = std.json.Value.parse("{\"testGroups\":$value}")?
+        let tests = std.json.Value.parse(
+            "{\"testGroups\":[{\"tgId\":1,\"parameterSet\":\"ML-KEM-768\",\"tests\":$value}]}"
+        )?
+        for doc in [groups, tests] {
+            assert try {
+                let _ = run_acvp(doc, doc, .MlkemKeyGen)?
+                false
+            } catch { Unreadable.Shape { .. } => true }
+        }
+    }
+}

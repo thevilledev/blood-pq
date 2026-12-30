@@ -136,6 +136,11 @@ Expected directory layout under `path/to/acvp`: `ML-KEM-keyGen-FIPS203/`,
 `ML-DSA-sigVer-FIPS204/`, each containing `prompt.json` and `expectedResults.json`. Every
 suite reports exact counts of cases run, passed, failed, and skipped (with reasons).
 
+Both runners require non-empty arrays for `testGroups` and each group's `tests`. Missing,
+empty or malformed lists cause exit code 2. The ACVP runner checks both the prompt and
+the expected results. The Wycheproof runner also checks `numberOfTests` when present,
+counting passed, failed and skipped cases.
+
 ## Wycheproof
 
 [Wycheproof](https://github.com/C2SP/wycheproof) is a public collection of test vectors aimed
@@ -154,13 +159,12 @@ ok    mlkem_512_encaps_test.json: 261 passed
 ok    x25519_test.json against X25519: 518 passed
 ok    x25519_test.json as the X25519 half of an X-Wing key: 518 passed
 ok    x25519_test.json as the X25519 half of an X-Wing ciphertext: 518 passed
-3255 vectors checked in 15 runs: all passed
+4348 vectors checked (69 skipped) in 24 runs: all passed
 ```
 
 It takes about ten seconds. It exits 0 when everything passes, 1 on any failure (naming the
-`tcId` of the first few), and 2 if a file is missing or not what it expects. The counts are
-for Wycheproof revision `ee7b4f7e6119`, the one Go 1.27 tests against; a newer one may have
-more.
+`tcId` of the first few), and 2 if a file is missing or malformed. The counts are for
+Wycheproof revision `cb2308fa39a7` and can change as new vectors are added.
 
 ### What runs
 
