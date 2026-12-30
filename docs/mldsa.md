@@ -163,13 +163,14 @@ pub enum Error { BadPublicKey, BadSecretKey, BadSignature, BadContext, SigningEx
 ## Wiping secrets
 
 `KeyPair` is a `linear struct` wrapping `seed` in `std.crypto.Secret<[u8; 32]>`, and
-`expand_seed` returns `std.crypto.Secret<Vec<u8>>`, so Blood's linear type checker prevents
-callers from silently dropping them without wiping:
+`expand_seed` returns `std.crypto.Secret<Vec<u8>>`. Blood requires callers to consume these
+values on every exit path. Defer the wipe immediately after key generation so it also
+runs if signing or verification fails.
 
 ```blood
 let keys = mldsa.keygen(.Mldsa87)?
+defer keys.wipe()
 // ... sign with keys.seed ...
-keys.wipe()
 ```
 
 Internally, `mldsa` wipes its working copies of `seed`, `s1`, `s2`, `t0`, `y`, `z` (including
