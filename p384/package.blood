@@ -11,7 +11,7 @@
 // `std.sys.Fs`.
 Package {
     name: "p384"
-    version: "0.1.1"
+    version: "0.1.2"
     src: "src"
     caps: [.Random, .Fs]
     deps: [

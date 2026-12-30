@@ -1,7 +1,7 @@
 // Deterministic ML-KEM. The caller supplies the seed and encapsulation bytes.
 Package {
     name: "mlkem_core"
-    version: "0.1.1"
+    version: "0.1.2"
     src: "src"
     caps: []
 }
